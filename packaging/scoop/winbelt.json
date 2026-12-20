@@ -1,12 +1,12 @@
 {
-  "version": "0.3.1",
-  "description": "The native Windows execution runtime for AI agents — fast POSIX shell, kernel AppContainer isolation, rollback snapshots, ConPTY & MCP.",
+  "version": "0.4.0",
+  "description": "The native Windows execution runtime for AI agents — fast streaming POSIX shell, kernel AppContainer isolation, rollback snapshots, ConPTY & MCP.",
   "homepage": "https://github.com/LexianLix/WinBelt",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/LexianLix/WinBelt/releases/download/v0.3.1/winbelt-v0.3.1-x86_64-pc-windows-msvc.zip",
-      "hash": "784c39877d06d54edb36238d5aeb0b8287baf8bf206f72a983b8c2fceb50715b"
+      "url": "https://github.com/LexianLix/WinBelt/releases/download/v0.4.0/winbelt-v0.4.0-x86_64-pc-windows-msvc.zip",
+      "hash": "5d4ea3e19ee19d138bcea7cc4505a9d8636716c2d21fcebdbcf0ed71554c7ab6"
     }
   },
   "bin": "winbelt.exe",
