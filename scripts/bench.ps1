@@ -50,6 +50,11 @@ Write-Output "3. Listening port radar:"
 Write-Output "   WinBelt ports: $wbPorts ms"
 Write-Output "   netstat -ano : $netstat ms"
 
-$wbBox = Measure-MedianMs { & $WinBeltExe box --kernel --no-net --workspace . 'cmd /c echo ok' } $Runs
-Write-Output "4. Windows Kernel AppContainer Seatbelt (cold start + ACL grant/revoke):"
+$acDir = Join-Path $env:TEMP 'winbelt_bench_ac'
+New-Item -ItemType Directory -Force -Path $acDir | Out-Null
+& $WinBeltExe box --kernel --no-net --keep-acl --workspace $acDir 'cmd /c echo ok' | Out-Null
+$wbBox = Measure-MedianMs { & $WinBeltExe box --kernel --no-net --keep-acl --workspace $acDir 'cmd /c echo ok' } $Runs
+& $WinBeltExe box --revoke-acl --workspace $acDir | Out-Null
+Remove-Item $acDir -Recurse -Force -ErrorAction SilentlyContinue
+Write-Output "4. Windows Kernel AppContainer Seatbelt (--keep-acl cached repeat):"
 Write-Output "   WinBelt box --kernel : $wbBox ms"

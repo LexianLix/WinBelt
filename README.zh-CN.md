@@ -6,62 +6,51 @@
 
 [English](README.md) | 简体中文
 
+<br/>
+
+<img src="assets/hero-compare.svg" alt="Vanilla Windows vs WinBelt 对比" width="900" />
+
 </div>
 
 ---
 
-## 为什么做 WinBelt？
+## 一行命令安装
 
-Claude Code、Codex、Cursor、Antigravity、Gemini CLI 在 macOS 上丝滑无比，到了 Windows 却频频踩坑。**WinBelt v0.2** 用一个纯 Rust、零运行时依赖的单文件可执行程序（仅 **2.63 MB**），一次性补齐 Windows 缺失的底层基础设施：
+```powershell
+# PowerShell 一键安装（自动下载 Release、校验 SHA256、写入用户 PATH）
+irm https://raw.githubusercontent.com/LexianLix/WinBelt/main/install.ps1 | iex
 
-### 实测性能（Windows 11 x64，5 次运行中位数）
+# 源码编译安装
+cargo install --path crates/winbelt-cli
+```
+
+安装后 5 秒完成本机 AI 开发环境配置：
+
+```powershell
+winbelt doctor --fix              # 体检并一键修复 Windows Git / UTF-8 常见坑
+winbelt setup --apply             # 自动备份并接入 Claude Code / Cursor / Codex / Antigravity / Gemini CLI + SKILL.md
+winbelt hook install-claude       # 启用 Claude Code PreToolUse 安全防线 & PostToolUse 自动查锁/查端口
+```
+
+---
+
+## 实测性能（Windows 11 x64，5 次运行中位数）
 | 测试项 | **WinBelt** | Git Bash | PowerShell 5.1 | PowerShell 7 |
 |---|---:|---:|---:|---:|
 | 三段管道冷启动（`echo \| grep \| tr`） | **9.6 ms** | 60.7 ms | 203.0 ms | 286.4 ms |
 | 递归源码搜索（`grep -rn`） | **17.1 ms** | 42.4 ms | 249.3 ms | — |
 | 端口与进程雷达（`winbelt ports`） | **14.1 ms** | — | — | — |
+| 内核 AppContainer 沙箱（`--kernel --keep-acl`） | **66.6 ms** | — | — | — |
 
 ---
 
-### 核心能力一览
+## 核心能力（v0.3.0 · 单文件 ~2.7 MB）
 
-1. **极速 POSIX 原生执行层（`winbelt exec`）**
-   - 原生支持 `&&`、`||`、`;`、管道 `|`、重定向 `>`/`2>&1`/`/dev/null`、非引号通配符 glob（`crates/*/Cargo.toml`、`src/**/*.rs`）。
-   - 纯 Rust 高速内建命令：`grep`、`find`、`jq`、`diff`、`base64`、`xargs`、`rm -rf`、`head`、`tail`、`cat`、`wc`、`sed`、`sort`、`uniq`、`stat`、`date`、`mktemp`、`which`、`lsof`、`kill`、`pbcopy`、`pbpaste`、`open`。
-   - **全链路强制 UTF-8**（自动无损解码 GB18030/CP936 与 CP1252）+ **Win32 Job Object 零僵尸回收** + **`RmGetList` 自动文件锁诊断**。
-
-2. **真·内核级 Windows Seatbelt 沙箱（`winbelt box --kernel`）**
-   - 基于 Windows 原生 **AppContainer**（无需管理员权限）：仅对 `--workspace` 授予临时 NTFS ACL（退出自动撤销），内核级阻断读取 `~/.ssh`/`~/.aws` 及工作区外写入；加 `--no-net` 时直接以 0 网络 Capability 启动，**Windows 内核直接拒绝一切 `socket()` 外连**。
-   - 同时支持 Win32 Job Object 内存/CPU/进程数/超时硬上限、`--ro` 只读、`--clean-env` 去密钥、执行前后文件变更审计。
-
-3. **原生 Win32 ConPTY 后台开发服务托管（`winbelt bg`）**
-   - 基于 `CreatePseudoConsole` 启动 `npm run dev`、`uvicorn`、`cargo watch`：自动清洗 ANSI 转义码、支持 `--wait-port` / `--wait-regex` 等待服务就绪再返回、`winbelt bg logs` 随时拉日志、`winbelt bg stop` 一键零残留回收整棵进程树。
-
-4. **MCP 护盾 & 自愈配置（`mcp-wrap` / `doctor --fix` / `setup --apply`）**
-   - `winbelt mcp-wrap`：包装 `.cmd`/`npx`/`uvx` MCP Server，彻底消灭黑框闪屏、CRLF/BOM 断连与僵尸子进程。
-   - `winbelt doctor --fix`：一键自动修复常见 Git/UTF-8 坑（`core.longpaths`、`core.autocrlf`、`core.quotepath`）。
-   - `winbelt setup --apply`：自动探测并备份配置，一键接入 Claude Code、Cursor、Codex、Antigravity、Gemini CLI、Windsurf 并安装全局 `SKILL.md`。
-
-5. **AppleScript for Windows 桌面语义层（`winbelt ctl`）**
-   - 纯 `windows-rs` 毫秒级控制：剪贴板文本/图片导出、窗口管理、后台 `PrintWindow` 无抢焦 PNG 截图、UIA3 无障碍语义树查看与控件调用、原生系统通知。
-
----
-
-## 快速上手
-
-```powershell
-# 源码编译安装到全局 PATH
-cargo install --path crates/winbelt-cli
-
-# 自检并一键修复 Git/UTF-8 常见坑
-winbelt doctor --fix
-
-# 预览并自动写入各 AI 客户端 MCP 配置 + 安装 SKILL.md
-winbelt setup --apply --dry-run
-winbelt setup --apply
-```
-
-所有命令均支持全局 `--json` 输出，并内置 **`winbelt mcp`** 统一 JSON-RPC 2.0 MCP Server（暴露 **17 个原生工具**）。
+1. **极速 POSIX 原生执行层（`winbelt exec`）**：原生 `&&`/`||`/管道/重定向/非引号 glob 通配符，纯 Rust 内建 `grep`、`find`、`jq`、`diff`、`base64`、`xargs`、`rm -rf`、`sed`、`lsof`、`kill`、`pbcopy`、`pbpaste`、`open`，全链路强制 UTF-8 + Job Object 零僵尸回收。
+2. **真·内核级 Windows Seatbelt + 后悔药（`winbelt box --kernel` / `winbelt rollback`）**：Windows 原生 **AppContainer**（无需管理员权限）内核级隔离文件系统与网络（`--no-net` 0 Capability 内核直拒 `socket()`），支持 `--keep-acl` 缓存加速、`--revoke-acl` 撤销、以及 `--snapshot` + `winbelt rollback` 一键回滚 AI 误改。
+3. **双向交互式 Win32 ConPTY 后台托管（`winbelt bg`）**：`bg start --wait-port` / `bg logs`（自动清洗 ANSI）/ **`bg send`**（通过 Windows Named Pipe 向运行中的服务/REPL 发送按键或 Ctrl-C）/ `bg stop` 零残留整树回收。
+4. **Claude Code 原生 Hook 引擎（`winbelt hook`）**：`PreToolUse` 自动拦截读取 `~/.ssh`、删系统目录等高危指令；`PostToolUse` 检测到 `os error 32` 或 `EADDRINUSE` 时自动运行 `RmGetList` / `IP Helper`，把占用进程 PID 与一键释放命令直接注入给 AI。
+5. **MCP 护盾 & 桌面语义控制（`mcp-wrap` / `ctl` / 18 个统一 MCP 工具）**：无黑框 `.cmd`/`npx`/`uvx` MCP 代理、Win32 剪贴板/窗口/后台 `PrintWindow` 截图/UIA3 无障碍树/原生通知。
 
 ## 开源协议
 

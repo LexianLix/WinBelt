@@ -12,7 +12,7 @@ use winbelt_desktop::uia::{click_point, inspect_ui_tree, invoke_element, type_te
 use winbelt_desktop::windows_ctl::{WindowAction, apply_window_action, list_windows};
 use winbelt_sandbox::appcontainer::run_appcontainer_exec;
 use winbelt_sandbox::doctor::run_doctor;
-use winbelt_sandbox::pty_bg::{BgStartOptions, bg_list, bg_logs, bg_start, bg_stop};
+use winbelt_sandbox::pty_bg::{BgStartOptions, bg_list, bg_logs, bg_send, bg_start, bg_stop};
 use winbelt_sandbox::sandbox::{SandboxOptions, run_sandboxed_shell};
 use winbelt_shell::{ExecOptions, run_command_str};
 
@@ -215,6 +215,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                     .get("audit_changes")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true),
+                snapshot: args
+                    .get("snapshot")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                keep_acl: args
+                    .get("keep_acl")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 restricted_token: true,
                 extra_env: BTreeMap::new(),
             };
@@ -270,6 +278,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 let list = bg_list().map_err(|e| e.to_string())?;
                 serde_json::to_value(list).map_err(|e| e.to_string())
             }
+        }
+        "winbelt_bg_send" => {
+            let id = req_str(args, "id")?;
+            let text = req_str(args, "text")?;
+            let enter = args.get("enter").and_then(|v| v.as_bool()).unwrap_or(false);
+            let bytes = bg_send(&id, &text, enter).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "id": id, "bytes_sent": bytes }))
         }
         "winbelt_bg_stop" => {
             let id = opt_str(args, "id");
@@ -484,6 +499,8 @@ fn tool_definitions() -> Value {
                     "clean_env": { "type": "boolean", "description": "Scrub host API keys and secrets from child env." },
                     "no_net": { "type": "boolean", "description": "Block outbound network (kernel-enforced when kernel_isolation is true)." },
                     "kernel_isolation": { "type": "boolean", "description": "Run inside a true Windows Kernel AppContainer with temporary workspace NTFS ACL and kernel socket blocking." },
+                    "keep_acl": { "type": "boolean", "description": "Cache workspace AppContainer ACE across repeated runs (~35ms repeat start)." },
+                    "snapshot": { "type": "boolean", "description": "Capture a rollback snapshot before running (undo via `winbelt rollback`)." },
                     "audit_changes": { "type": "boolean", "description": "Return created/modified/deleted workspace files (default true)." }
                 },
                 "required": ["command"]
@@ -515,6 +532,19 @@ fn tool_definitions() -> Value {
                     "tail": { "type": "integer", "description": "Number of tail lines to return (default 80)." },
                     "raw": { "type": "boolean", "description": "Preserve raw ANSI escape codes." }
                 }
+            }
+        },
+        {
+            "name": "winbelt_bg_send",
+            "description": "Send interactive input or control keys (supports \\n, \\r, \\x03 Ctrl-C) into a running ConPTY background session via its Windows Named Pipe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Session ID." },
+                    "text": { "type": "string", "description": "Text or escape sequence to send." },
+                    "enter": { "type": "boolean", "description": "Append Enter (CRLF) after text." }
+                },
+                "required": ["id", "text"]
             }
         },
         {

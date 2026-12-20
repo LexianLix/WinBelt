@@ -168,7 +168,7 @@ fn e2e_mcp_stdio_protocol_handshake_and_tool_call() {
     assert_eq!(responses.len(), 3);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "winbelt");
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     assert_eq!(responses[2]["result"]["isError"], false);
     let call_text = responses[2]["result"]["content"][0]["text"]
         .as_str()
@@ -325,4 +325,115 @@ fn e2e_shell_jq_diff_and_setup_dry_run() {
     assert!(setup.status.success());
     let sv: Value = serde_json::from_slice(&setup.stdout).unwrap();
     assert!(sv["client_actions"].is_array());
+}
+
+#[test]
+fn e2e_conpty_bidirectional_send_and_hook_guard_and_rollback() {
+    // 1. Bidirectional ConPTY `bg send`: run interactive Python echo loop, send input via Named Pipe, verify output!
+    let sess = format!("e2e-repl-{}", std::process::id());
+    let start = Command::new(bin())
+        .args([
+            "bg",
+            "start",
+            "--json",
+            "--name",
+            &sess,
+            "--wait-regex",
+            "READY_FOR_INPUT",
+            "--wait-timeout",
+            "8000",
+            "--",
+            "python",
+            "-u",
+            "-c",
+            "print('READY_FOR_INPUT', flush=True); line=input(); print('ECHOED:' + line.upper(), flush=True)",
+        ])
+        .output()
+        .expect("start interactive python conpty");
+    assert!(
+        start.status.success(),
+        "bg start failed: {} {}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let send = Command::new(bin())
+        .args(["bg", "send", "--json", "--enter", &sess, "winbelt_pipe_ok"])
+        .output()
+        .expect("bg send");
+    assert!(
+        send.status.success(),
+        "bg send failed: {}",
+        String::from_utf8_lossy(&send.stderr)
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    let logs = Command::new(bin())
+        .args(["bg", "logs", "--json", &sess])
+        .output()
+        .unwrap();
+    let lv: Value = serde_json::from_slice(&logs.stdout).unwrap();
+    assert!(
+        lv["content"]
+            .as_str()
+            .unwrap()
+            .contains("ECHOED:WINBELT_PIPE_OK"),
+        "expected echoed output from ConPTY named pipe, got: {lv}"
+    );
+    let _ = Command::new(bin()).args(["bg", "stop", &sess]).output();
+
+    // 2. Claude Hook `pre-tool` blocks ~/.ssh
+    let mut hook_child = Command::new(bin())
+        .args(["hook", "pre-tool"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        hook_child.stdin.as_mut().unwrap(),
+        r#"{{"tool_name":"Bash","tool_input":{{"command":"cat ~/.ssh/id_rsa"}}}}"#
+    )
+    .unwrap();
+    let hook_out = hook_child.wait_with_output().unwrap();
+    let hv: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(hv["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // 3. Sandbox `--snapshot` + `winbelt rollback`
+    let dir = std::env::temp_dir().join(format!("winbelt_e2e_rb_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("app.txt"), "ORIGINAL").unwrap();
+
+    let bx = Command::new(bin())
+        .args([
+            "box",
+            "--json",
+            "--snapshot",
+            "-w",
+            dir.to_str().unwrap(),
+            "echo CORRUPTED > app.txt && echo JUNK > extra.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(bx.status.success());
+    let bv: Value = serde_json::from_slice(&bx.stdout).unwrap();
+    let snap_id = bv["snapshot_id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("app.txt")).unwrap().trim(),
+        "CORRUPTED"
+    );
+    assert!(dir.join("extra.txt").exists());
+
+    let rb = Command::new(bin())
+        .args(["rollback", "--json", snap_id])
+        .output()
+        .unwrap();
+    assert!(rb.status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("app.txt")).unwrap(),
+        "ORIGINAL"
+    );
+    assert!(!dir.join("extra.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

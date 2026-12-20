@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="960" y2="440" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B0F17"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="440" rx="16" fill="url(#bgGrad)"/>
+  <rect x="0.5" y="0.5" width="959" height="439" rx="15.5" stroke="#1F2937"/>
+
+  <!-- Header -->
+  <text x="32" y="40" fill="#F9FAFB" font-family="ui-sans-serif, -apple-system, Segoe UI, sans-serif" font-size="18" font-weight="700">Why AI Coding Agents Struggle on Windows — and How WinBelt Fixes It</text>
+  <rect x="742" y="20" width="186" height="28" rx="14" fill="#0F2937" stroke="#1E3A5F"/>
+  <text x="835" y="39" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="600">2.6 MB · Pure Rust · 0 Deps</text>
+
+  <!-- Left Panel: Vanilla Windows -->
+  <rect x="28" y="64" width="440" height="348" rx="12" fill="#13161F" stroke="#3F1D24"/>
+  <rect x="28" y="64" width="440" height="34" rx="12" fill="#1C1419"/>
+  <circle cx="48" cy="81" r="5" fill="#EF4444"/>
+  <circle cx="66" cy="81" r="5" fill="#F59E0B" opacity="0.55"/>
+  <circle cx="84" cy="81" r="5" fill="#6B7280" opacity="0.4"/>
+  <text x="104" y="85" fill="#FCA5A5" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="600">Vanilla Windows (PS 5.1 / Git Bash)</text>
+
+  <g font-family="ui-monospace, Consolas, monospace" font-size="11.5">
+    <text x="44" y="122" fill="#9CA3AF">$ cargo build &amp;&amp; grep -rn TODO src/ 2&gt;/dev/null</text>
+    <text x="44" y="140" fill="#F87171">The token '&amp;&amp;' is not a valid statement separator.</text>
+    <text x="44" y="156" fill="#6B7280">Cold start: 203 ms (PS5) / 286 ms (PS7) / 61 ms (Bash)</text>
+
+    <text x="44" y="190" fill="#9CA3AF">$ rm -rf ./target</text>
+    <text x="44" y="208" fill="#F87171">os error 32: File is being used by another process.</text>
+    <text x="44" y="224" fill="#6B7280">(No idea which PID holds the lock...)</text>
+
+    <text x="44" y="258" fill="#9CA3AF">$ python untrusted_script.py</text>
+    <text x="44" y="276" fill="#FBBF24">WARNING: No native Seatbelt / bubblewrap sandbox.</text>
+    <text x="44" y="292" fill="#F87171">Script can freely read ~/.ssh/id_rsa &amp; exfiltrate.</text>
+
+    <text x="44" y="326" fill="#9CA3AF">$ npx -y @mcp/server-filesystem .</text>
+    <text x="44" y="344" fill="#F87171">Flashes black cmd.exe window · CRLF breaks JSON-RPC</text>
+    <text x="44" y="360" fill="#F87171">Leaves zombie node.exe holding port 3000 on exit</text>
+
+    <rect x="44" y="376" width="408" height="22" rx="6" fill="#2A1215"/>
+    <text x="56" y="391" fill="#FCA5A5" font-size="11">Result: Flaky tool calls, mojibake, zombies, no sandbox</text>
+  </g>
+
+  <!-- Right Panel: WinBelt -->
+  <rect x="492" y="64" width="440" height="348" rx="12" fill="#0F1722" stroke="#164E63"/>
+  <rect x="492" y="64" width="440" height="34" rx="12" fill="#0E222E"/>
+  <circle cx="512" cy="81" r="5" fill="#10B981"/>
+  <circle cx="530" cy="81" r="5" fill="#38BDF8"/>
+  <circle cx="548" cy="81" r="5" fill="#818CF8"/>
+  <text x="568" y="85" fill="#6EE7B7" font-family="ui-monospace, Consolas, monospace" font-size="12" font-weight="600">WinBelt v0.3 (CLI + 18-Tool MCP + Hooks)</text>
+
+  <g font-family="ui-monospace, Consolas, monospace" font-size="11.5">
+    <text x="508" y="122" fill="#E5E7EB">$ winbelt exec 'echo "你好" | grep 你好 &amp;&amp; jq -r .v'</text>
+    <text x="508" y="140" fill="#34D399">你好  ·  0.3.0  (UTF-8 forced · 0 zombie children)</text>
+    <text x="508" y="156" fill="#38BDF8">Cold start: 9.6 ms  (6.3x vs Git Bash · 30x vs PS7)</text>
+
+    <text x="508" y="190" fill="#E5E7EB">$ winbelt lock ./target --kill</text>
+    <text x="508" y="208" fill="#34D399">[RmGetList] PID 14820 (rust-analyzer.exe) -&gt; Released</text>
+    <text x="508" y="224" fill="#94A3B8">Auto-runs on rm failures &amp; Claude PostToolUse hooks</text>
+
+    <text x="508" y="258" fill="#E5E7EB">$ winbelt box --kernel --no-net --snapshot -w .</text>
+    <text x="508" y="276" fill="#34D399">Windows Kernel AppContainer + Job Object active</text>
+    <text x="508" y="292" fill="#38BDF8">~/.ssh DENIED by OS kernel · sockets BLOCKED · undoable</text>
+
+    <text x="508" y="326" fill="#E5E7EB">$ winbelt bg start --wait-port 3000 -- npm run dev</text>
+    <text x="508" y="344" fill="#34D399">ConPTY ready in 410ms · ANSI-clean logs · bg send OK</text>
+    <text x="508" y="360" fill="#94A3B8">mcp-wrap: zero console flash, CRLF scrubbed, tree killed</text>
+
+    <rect x="508" y="376" width="408" height="22" rx="6" fill="#0B2E26"/>
+    <text x="520" y="391" fill="#6EE7B7" font-size="11">Result: macOS-grade speed, kernel Seatbelt &amp; UIA3 control</text>
+  </g>
+</svg>

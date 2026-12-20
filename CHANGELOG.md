@@ -2,22 +2,26 @@
 
 All notable changes to **WinBelt** are documented in this file.
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- **Bidirectional Win32 ConPTY Input (`winbelt bg send` + `winbelt_bg_send` MCP tool)**:
+  - Each ConPTY supervisor (`__bg-host`) exposes a Windows Named Pipe (`\\.\pipe\winbelt-bg-<id>`) so agents and users can send live text, Enter (`--enter`), or control keys (`\x03` Ctrl-C) into running dev servers or REPLs.
+- **Fast Cached Kernel AppContainer (`--keep-acl` / `--revoke-acl`)**:
+  - Checks existing DACL entries via `GetExplicitEntriesFromAclW` + `EqualSid` to skip redundant recursive `SetNamedSecurityInfoW` walks across repeated agent runs in large repositories.
+- **Sandbox Rollback Snapshots (`winbelt box --snapshot` + `winbelt rollback`)**:
+  - Captures lightweight pre-run workspace snapshots and restores modified/deleted files while removing newly created junk files in one command.
+- **Claude Code / Cursor Native Hook Engine (`winbelt hook`)**:
+  - `winbelt hook pre-tool`: guards against `~/.ssh`/`~/.aws`/`~/.gnupg` reads, `C:\Windows\System32` edits, and destructive root wipes.
+  - `winbelt hook post-tool`: automatically detects `os error 32` / `EBUSY` / `Access Denied` / `EADDRINUSE` and injects live `RmGetList` lock-holder or port-owner diagnostics straight into the agent's context.
+  - `winbelt hook install-claude`: safely backs up and configures `~/.claude/settings.json`.
+- **Global Distribution & Visuals**:
+  - One-line PowerShell installer (`install.ps1`) with SHA256 verification and PATH registration, WinGet manifest (`packaging/winget/WinBelt.yaml`), Scoop manifest (`packaging/scoop/winbelt.json`), and SVG hero comparison graphic (`assets/hero-compare.svg`).
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
-- **True Windows Kernel Seatbelt (`winbelt box --kernel` / AppContainer)**:
-  - Launches child processes inside a native Windows **AppContainer** (`CreateAppContainerProfile` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`) with zero Admin privileges required.
-  - Grants temporary NTFS ACL access **only** to `--workspace` and isolated temp staging (revoked cleanly via RAII guard on exit), blocking reads of `~/.ssh`, `~/.aws`, and writes outside the workspace at the Windows kernel layer.
-  - Enforces **kernel-level network blocking** (`--no-net` passes 0 capabilities so even raw `socket()` calls fail with `WSAEACCES`), combined with Win32 Job Object memory/CPU/process/timeout caps.
-- **Native Win32 ConPTY Background Service Manager (`winbelt bg`)**:
-  - `winbelt bg start --name <id> --wait-port <PORT> --wait-regex <PAT> -- <cmd...>` runs dev servers inside native `CreatePseudoConsole` with automatic VT100/ANSI log stripping, readiness gating, and zero-zombie Job Object supervision.
-  - `winbelt bg list`, `winbelt bg logs <id>`, and `winbelt bg stop <id|--all>` exposed via CLI and **3 new MCP tools** (`winbelt_bg_start`, `winbelt_bg_logs`, `winbelt_bg_stop` — 17 total tools).
-- **POSIX Shell Upgrades (`winbelt exec`)**:
-  - Unquoted POSIX glob expansion (`*`, `?`, `**`) preserving quoted literals (`"*.rs"`).
-  - New pure-Rust builtins: `jq` (JSON path/array/pipe queries, `-r`, `-c`, `-e`, `keys`, `length`, `type`), `diff` (`-u`, `-q`), `base64` (`-d`), `xargs` (`-I`, `-n`, `-r`), `stat`, `date`, `mktemp`.
-- **Self-Healing Diagnostics & Multi-Client Auto-Setup**:
-  - `winbelt doctor --fix` automatically fixes safe user-scope Git/UTF-8 traps (`core.longpaths`, `core.autocrlf`, `core.quotepath`).
-  - `winbelt setup --apply [--target all|claude|cursor|codex|antigravity|gemini|windsurf] [--dry-run]` backs up existing configs and merges the `winbelt` MCP server entry + installs `SKILL.md`.
+- True Windows Kernel AppContainer Seatbelt (`winbelt box --kernel`), native ConPTY background service manager (`winbelt bg`), unquoted POSIX globbing, pure-Rust `jq`/`diff`/`base64`/`xargs`/`stat`/`date`/`mktemp`, `winbelt doctor --fix`, and multi-client `winbelt setup --apply`.
 
 ## [0.1.0] - 2026-12-20
 

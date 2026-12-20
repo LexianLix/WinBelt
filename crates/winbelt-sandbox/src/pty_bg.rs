@@ -8,6 +8,8 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winbelt_core::encoding::{decode_windows_bytes, utf8_env_overrides};
 use winbelt_core::job::{JobLimits, ProcessJob};
@@ -17,9 +19,13 @@ use winbelt_shell::builtins::resolve_executable;
 
 use crate::sandbox::{build_unicode_env_block, join_windows_cmdline};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile, WriteFile};
 use windows::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON};
-use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -103,6 +109,76 @@ fn meta_path(id: &str) -> PathBuf {
 
 fn log_path(id: &str) -> PathBuf {
     bg_state_dir().join(format!("{id}.log"))
+}
+
+pub fn input_pipe_name(id: &str) -> String {
+    format!(r"\\.\pipe\winbelt-bg-{}", sanitize_id(id))
+}
+
+/// Send interactive input (text, newline, or control sequences like `\x03` Ctrl-C)
+/// directly to a running ConPTY session via its Windows Named Pipe.
+pub fn bg_send(id: &str, input: &str, append_enter: bool) -> Result<usize> {
+    let mpath = meta_path(id);
+    let meta = read_meta(&mpath)
+        .map_err(|_| WinBeltError::Message(format!("Background session '{id}' not found")))?;
+    if !is_pid_alive(meta.child_pid) && !is_pid_alive(meta.supervisor_pid) {
+        return Err(WinBeltError::Message(format!(
+            "Background session '{id}' is not running"
+        )));
+    }
+
+    let mut payload = unescape_pty_input(input);
+    if append_enter {
+        payload.push_str("\r\n");
+    }
+
+    let pipe_path = input_pipe_name(id);
+    let mut pipe = OpenOptions::new()
+        .write(true)
+        .open(&pipe_path)
+        .map_err(|e| {
+            WinBeltError::Message(format!(
+                "Failed to connect to ConPTY input pipe '{pipe_path}': {e}"
+            ))
+        })?;
+    pipe.write_all(payload.as_bytes())?;
+    pipe.flush()?;
+    Ok(payload.len())
+}
+
+fn unescape_pty_input(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('x') => {
+                    let h1 = chars.next();
+                    let h2 = chars.next();
+                    if let (Some(a), Some(b)) = (h1, h2) {
+                        let hex = format!("{a}{b}");
+                        if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                            out.push(byte as char);
+                            continue;
+                        }
+                    }
+                    out.push_str("\\x");
+                }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -475,6 +551,54 @@ pub fn run_bg_host(id: &str, cwd: &Path, command: &[String]) -> Result<i32> {
         };
         let _ = write_meta(&mpath, &meta);
 
+        // Spawn Named Pipe input server (`\\.\pipe\winbelt-bg-<id>`) so `winbelt bg send`
+        // can stream interactive stdin / keystrokes into the running ConPTY!
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let pipe_name_str = input_pipe_name(id);
+        let pty_in_raw = pty_in_write.0 as usize;
+        let input_thread = std::thread::spawn(move || {
+            let pipe_w = to_wide_null(OsStr::new(&pipe_name_str));
+            let pty_in = HANDLE(pty_in_raw as *mut c_void);
+            while !stop_clone.load(Ordering::Relaxed) {
+                let hpipe = CreateNamedPipeW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    8,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                );
+                if hpipe == INVALID_HANDLE_VALUE || hpipe.is_invalid() {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                let _ = ConnectNamedPipe(hpipe, None);
+                if stop_clone.load(Ordering::Relaxed) {
+                    let _ = DisconnectNamedPipe(hpipe);
+                    let _ = CloseHandle(hpipe);
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let mut read_bytes: u32 = 0;
+                while ReadFile(hpipe, Some(&mut buf), Some(&mut read_bytes), None).is_ok()
+                    && read_bytes > 0
+                {
+                    let mut written: u32 = 0;
+                    let _ = WriteFile(
+                        pty_in,
+                        Some(&buf[..read_bytes as usize]),
+                        Some(&mut written),
+                        None,
+                    );
+                }
+                let _ = DisconnectNamedPipe(hpipe);
+                let _ = CloseHandle(hpipe);
+            }
+        });
+
         // Stream ConPTY output directly to `<id>.log` on a dedicated reader thread
         let lpath_clone = lpath.clone();
         let reader_file = std::fs::File::from_raw_handle(pty_out_read.0);
@@ -506,11 +630,16 @@ pub fn run_bg_host(id: &str, cwd: &Path, command: &[String]) -> Result<i32> {
             1
         };
 
+        // Wake and stop the Named Pipe input thread cleanly
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = OpenOptions::new().write(true).open(input_pipe_name(id));
+
         let _ = job.terminate(exit_code as u32);
         let _ = CloseHandle(pi.hProcess);
         ClosePseudoConsole(hpc);
         let _ = CloseHandle(pty_in_write);
         let _ = log_thread.join();
+        let _ = input_thread.join();
         drop(job);
 
         meta.status = "exited".to_owned();

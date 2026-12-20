@@ -1,0 +1,29 @@
+PackageIdentifier: LexianLix.WinBelt
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: LexianLix
+PublisherUrl: https://github.com/LexianLix/WinBelt
+PackageName: WinBelt
+PackageUrl: https://github.com/LexianLix/WinBelt
+License: MIT
+LicenseUrl: https://github.com/LexianLix/WinBelt/blob/main/LICENSE
+ShortDescription: The missing Seatbelt & native Rust runtime for AI agents on Windows.
+Moniker: winbelt
+Tags:
+  - ai
+  - agent
+  - mcp
+  - sandbox
+  - rust
+  - cli
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: winbelt.exe
+        PortableCommandAlias: winbelt
+    InstallerUrl: https://github.com/LexianLix/WinBelt/releases/download/v0.3.0/winbelt-v0.3.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

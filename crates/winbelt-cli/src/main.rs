@@ -4,6 +4,7 @@ mod setup;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::PathBuf;
 use winbelt_core::encoding::init_utf8_console;
 use winbelt_core::job::JobLimits;
@@ -14,11 +15,15 @@ use winbelt_desktop::clipboard;
 use winbelt_desktop::notify::send_notification;
 use winbelt_desktop::uia::{click_point, inspect_ui_tree, invoke_element, type_text};
 use winbelt_desktop::windows_ctl::{WindowAction, apply_window_action, list_windows};
-use winbelt_sandbox::appcontainer::run_appcontainer_exec;
+use winbelt_sandbox::appcontainer::{revoke_workspace_acl, run_appcontainer_exec};
 use winbelt_sandbox::doctor::{run_doctor, run_doctor_fix};
+use winbelt_sandbox::hook::{evaluate_post_tool, evaluate_pre_tool, install_claude_hooks};
 use winbelt_sandbox::mcp_wrap::run_mcp_wrap;
-use winbelt_sandbox::pty_bg::{BgStartOptions, bg_list, bg_logs, bg_start, bg_stop, run_bg_host};
+use winbelt_sandbox::pty_bg::{
+    BgStartOptions, bg_list, bg_logs, bg_send, bg_start, bg_stop, run_bg_host,
+};
 use winbelt_sandbox::sandbox::{SandboxOptions, run_sandboxed_exec, run_sandboxed_shell};
+use winbelt_sandbox::snapshot::{list_snapshots, rollback_snapshot};
 use winbelt_shell::{ExecOptions, run_command_str};
 
 #[derive(Parser)]
@@ -93,9 +98,36 @@ enum Commands {
         /// Enforce true Windows Kernel AppContainer isolation (kernel filesystem + socket boundary!)
         #[arg(long, alias = "appcontainer")]
         kernel: bool,
+        /// Cache workspace NTFS ACE across repeated --kernel runs (~35ms repeat start; clean with --revoke-acl)
+        #[arg(long)]
+        keep_acl: bool,
+        /// Revoke any cached AppContainer ACE from --workspace and exit
+        #[arg(long)]
+        revoke_acl: bool,
+        /// Capture a lightweight rollback snapshot before execution (`winbelt rollback` to undo edits)
+        #[arg(long)]
+        snapshot: bool,
         /// Command string (or executable + args when --direct or --kernel is set)
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+
+    /// Rollback a workspace to a snapshot captured by `winbelt box --snapshot`
+    Rollback {
+        /// Optional snapshot ID (defaults to latest snapshot for --workspace or globally)
+        snapshot_id: Option<String>,
+        /// Filter latest snapshot by workspace path
+        #[arg(long, short = 'w')]
+        workspace: Option<PathBuf>,
+        /// List available rollback snapshots instead of restoring
+        #[arg(long)]
+        list: bool,
+    },
+
+    /// Claude Code / Cursor Hook engine (PreToolUse guard + PostToolUse auto lock/port diagnosis)
+    Hook {
+        #[command(subcommand)]
+        op: HookCommand,
     },
 
     /// Manage ConPTY-supervised background dev servers with ANSI-clean logs and zero-zombie cleanup
@@ -164,7 +196,7 @@ enum Commands {
         cmd: Vec<String>,
     },
 
-    /// Start the unified WinBelt JSON-RPC 2.0 MCP stdio server (17 native Windows tools)
+    /// Start the unified WinBelt JSON-RPC 2.0 MCP stdio server (18 native Windows tools)
     Mcp,
 
     /// Audit Windows AI-agent readiness (and optionally auto-apply safe Git fixes via --fix)
@@ -225,11 +257,33 @@ enum BgCommand {
         #[arg(long)]
         raw: bool,
     },
+    /// Send interactive text or control keys (e.g. `r\n`, `\x03`) to a running ConPTY session
+    Send {
+        id: String,
+        /// Input text (supports \n, \r, \t, \x03 Ctrl-C)
+        text: String,
+        /// Append CRLF Enter after text
+        #[arg(long)]
+        enter: bool,
+    },
     /// Stop one or all background ConPTY sessions (kills entire child process tree)
     Stop {
         id: Option<String>,
         #[arg(long)]
         all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCommand {
+    /// Evaluate a Claude Code PreToolUse JSON event on stdin (guards ~/.ssh, system dirs, root wipes)
+    PreTool,
+    /// Evaluate a Claude Code PostToolUse JSON event on stdin (auto-diagnoses os error 32 locks & EADDRINUSE ports)
+    PostTool,
+    /// Safely backup and install WinBelt PreToolUse/PostToolUse hooks into ~/.claude/settings.json
+    InstallClaude {
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -399,12 +453,33 @@ fn run(cli: Cli) -> Result<i32> {
             no_audit,
             direct,
             kernel,
+            keep_acl,
+            revoke_acl,
+            snapshot,
             command,
         } => {
+            let ws_dir = workspace
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            if revoke_acl {
+                revoke_workspace_acl(&ws_dir)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "revoked_workspace": ws_dir.display().to_string()
+                        }))?
+                    );
+                } else {
+                    println!("Revoked cached AppContainer ACE on {}", ws_dir.display());
+                }
+                return Ok(0);
+            }
+            if command.is_empty() {
+                anyhow::bail!("winbelt box requires a command (or pass --revoke-acl)");
+            }
             let opts = SandboxOptions {
-                workspace: workspace.unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                }),
+                workspace: ws_dir,
                 timeout_ms: timeout,
                 memory_limit_mb: Some(max_mem_mb),
                 max_processes: Some(max_procs),
@@ -413,6 +488,8 @@ fn run(cli: Cli) -> Result<i32> {
                 clean_env,
                 no_net,
                 audit_changes: !no_audit,
+                snapshot,
+                keep_acl,
                 restricted_token: true,
                 extra_env: BTreeMap::new(),
             };
@@ -452,9 +529,81 @@ fn run(cli: Cli) -> Result<i32> {
                         audit.deleted.len()
                     );
                 }
+                if let Some(ref snap_id) = res.snapshot_id {
+                    eprintln!(
+                        "[winbelt box] snapshot={snap_id} (undo via `winbelt rollback {snap_id}`)"
+                    );
+                }
             }
             Ok(res.exit_code)
         }
+
+        Commands::Rollback {
+            snapshot_id,
+            workspace,
+            list,
+        } => {
+            if list {
+                let snaps = list_snapshots()?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&snaps)?);
+                } else if snaps.is_empty() {
+                    println!("No rollback snapshots found.");
+                } else {
+                    println!("{:<22} {:<8} WORKSPACE", "SNAPSHOT_ID", "FILES");
+                    for s in &snaps {
+                        println!("{:<22} {:<8} {}", s.id, s.file_count, s.workspace);
+                    }
+                }
+            } else {
+                let rep = rollback_snapshot(snapshot_id.as_deref(), workspace.as_deref())?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                } else {
+                    println!(
+                        "Rolled back '{}' -> restored {} file(s), removed {} new file(s) in {}",
+                        rep.snapshot_id, rep.restored_files, rep.removed_new_files, rep.workspace
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Hook { op } => match op {
+            HookCommand::PreTool => {
+                let mut raw = String::new();
+                std::io::stdin().read_to_string(&mut raw)?;
+                let payload: serde_json::Value =
+                    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+                let out = evaluate_pre_tool(&payload);
+                println!("{}", serde_json::to_string(&out)?);
+                Ok(0)
+            }
+            HookCommand::PostTool => {
+                let mut raw = String::new();
+                std::io::stdin().read_to_string(&mut raw)?;
+                let payload: serde_json::Value =
+                    serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+                let out = evaluate_post_tool(&payload);
+                println!("{}", serde_json::to_string(&out)?);
+                Ok(0)
+            }
+            HookCommand::InstallClaude { dry_run } => {
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "winbelt".to_owned());
+                let res = install_claude_hooks(&exe, dry_run);
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("[{}] {}", res.status, res.path);
+                    if let Some(ref bak) = res.backup {
+                        println!("Backup: {bak}");
+                    }
+                }
+                Ok(0)
+            }
+        },
 
         Commands::Bg { op } => match op {
             BgCommand::Start {
@@ -524,6 +673,22 @@ fn run(cli: Cli) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else if !res.content.is_empty() {
                     println!("{}", res.content);
+                }
+                Ok(0)
+            }
+            BgCommand::Send { id, text, enter } => {
+                let bytes = bg_send(&id, &text, enter)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "id": id,
+                            "bytes_sent": bytes
+                        }))?
+                    );
+                } else {
+                    println!("Sent {bytes} byte(s) to ConPTY session '{id}'");
                 }
                 Ok(0)
             }

@@ -9,11 +9,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
-authors = ["WinBelt Contributors"]
-repository = "https://github.com/winbelt/winbelt"
+authors = ["LexianLix", "WinBelt Contributors"]
+repository = "https://github.com/LexianLix/WinBelt"
 keywords = ["windows", "ai", "agent", "mcp", "sandbox"]
 categories = ["command-line-utilities", "development-tools", "os::windows-apis"]
 
@@ -54,6 +54,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Ole",
