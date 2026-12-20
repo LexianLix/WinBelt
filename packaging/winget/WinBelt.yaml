@@ -1,5 +1,5 @@
 PackageIdentifier: LexianLix.WinBelt
-PackageVersion: 0.3.0
+PackageVersion: 0.3.1
 PackageLocale: en-US
 Publisher: LexianLix
 PublisherUrl: https://github.com/LexianLix/WinBelt
@@ -7,7 +7,7 @@ PackageName: WinBelt
 PackageUrl: https://github.com/LexianLix/WinBelt
 License: MIT
 LicenseUrl: https://github.com/LexianLix/WinBelt/blob/main/LICENSE
-ShortDescription: The missing Seatbelt & native Rust runtime for AI agents on Windows.
+ShortDescription: The native Windows execution runtime for AI agents — fast POSIX shell, kernel AppContainer isolation, rollback snapshots, ConPTY & MCP.
 Moniker: winbelt
 Tags:
   - ai
@@ -23,7 +23,7 @@ Installers:
     NestedInstallerFiles:
       - RelativeFilePath: winbelt.exe
         PortableCommandAlias: winbelt
-    InstallerUrl: https://github.com/LexianLix/WinBelt/releases/download/v0.3.0/winbelt-v0.3.0-x86_64-pc-windows-msvc.zip
-    InstallerSha256: E8F7D022F454E1B8778E7BF8D6EC8BFEE0A95A8579790D19FC48BEE5E57FF547
+    InstallerUrl: https://github.com/LexianLix/WinBelt/releases/download/v0.3.1/winbelt-v0.3.1-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 784C39877D06D54EDB36238D5AEB0B8287BAF8BF206F72A983B8C2FCEB50715B
 ManifestType: singleton
 ManifestVersion: 1.6.0

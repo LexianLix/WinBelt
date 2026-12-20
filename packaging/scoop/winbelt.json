@@ -1,12 +1,12 @@
 {
-  "version": "0.3.0",
-  "description": "The missing Seatbelt & native Rust runtime for AI agents on Windows.",
+  "version": "0.3.1",
+  "description": "The native Windows execution runtime for AI agents — fast POSIX shell, kernel AppContainer isolation, rollback snapshots, ConPTY & MCP.",
   "homepage": "https://github.com/LexianLix/WinBelt",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/LexianLix/WinBelt/releases/download/v0.3.0/winbelt-v0.3.0-x86_64-pc-windows-msvc.zip",
-      "hash": "e8f7d022f454e1b8778e7bf8d6ec8bfee0a95a8579790d19fc48bee5e57ff547"
+      "url": "https://github.com/LexianLix/WinBelt/releases/download/v0.3.1/winbelt-v0.3.1-x86_64-pc-windows-msvc.zip",
+      "hash": "784c39877d06d54edb36238d5aeb0b8287baf8bf206f72a983b8c2fceb50715b"
     }
   },
   "bin": "winbelt.exe",
