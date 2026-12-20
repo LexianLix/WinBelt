@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Core Win32 primitives, UTF-8 normalization, path translation, process/port/lock inspection for WinBelt."
 
 [dependencies]

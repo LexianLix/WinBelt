@@ -18,10 +18,10 @@ keywords = ["windows", "ai", "agent", "mcp", "sandbox"]
 categories = ["command-line-utilities", "development-tools", "os::windows-apis"]
 
 [workspace.dependencies]
-winbelt-core = { path = "crates/winbelt-core" }
-winbelt-shell = { path = "crates/winbelt-shell" }
-winbelt-sandbox = { path = "crates/winbelt-sandbox" }
-winbelt-desktop = { path = "crates/winbelt-desktop" }
+winbelt-core = { version = "0.3.0", path = "crates/winbelt-core" }
+winbelt-shell = { version = "0.3.0", path = "crates/winbelt-shell" }
+winbelt-sandbox = { version = "0.3.0", path = "crates/winbelt-sandbox" }
+winbelt-desktop = { version = "0.3.0", path = "crates/winbelt-desktop" }
 
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }

@@ -4,7 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "AppleScript for Windows: native Win32/UIA3 clipboard, window control, PrintWindow capture, UI tree inspection, and toast notifications."
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "AppleScript for Windows: native Win32/UIA3 clipboard, window control, PrintWindow capture, UIA3 tree inspection, and toast notifications."
 
 [dependencies]
 winbelt-core.workspace = true
