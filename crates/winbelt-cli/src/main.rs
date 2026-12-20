@@ -55,6 +55,9 @@ enum Commands {
         /// Optional hard memory cap in MB
         #[arg(long)]
         max_mem_mb: Option<u64>,
+        /// Combined stdout + stderr capture limit in bytes (0 discards output)
+        #[arg(long, default_value_t = winbelt_shell::DEFAULT_OUTPUT_BYTES)]
+        max_output_bytes: usize,
         /// Extra environment variables (KEY=VALUE)
         #[arg(long = "env", short = 'e')]
         envs: Vec<String>,
@@ -71,6 +74,9 @@ enum Commands {
         /// Hard timeout in milliseconds
         #[arg(long, default_value_t = 60_000)]
         timeout: u64,
+        /// Combined stdout + stderr capture limit in bytes
+        #[arg(long, default_value_t = winbelt_shell::DEFAULT_OUTPUT_BYTES)]
+        max_output_bytes: usize,
         /// Hard memory ceiling in MB
         #[arg(long, default_value_t = 1024)]
         max_mem_mb: u64,
@@ -441,6 +447,7 @@ fn run(cli: Cli) -> Result<i32> {
             cwd,
             timeout,
             max_mem_mb,
+            max_output_bytes,
             envs,
             command,
         } => {
@@ -455,6 +462,8 @@ fn run(cli: Cli) -> Result<i32> {
                     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
                 }),
                 env: env_map,
+                max_output_bytes,
+                live_output: !as_json,
                 timeout_ms: Some(timeout),
                 job_limits: JobLimits {
                     memory_limit_bytes: max_mem_mb.map(|mb| (mb as usize) * 1024 * 1024),
@@ -468,6 +477,9 @@ fn run(cli: Cli) -> Result<i32> {
             } else {
                 print!("{}", res.stdout);
                 eprint!("{}", res.stderr);
+                if res.output_truncated {
+                    eprintln!("winbelt: output truncated at {max_output_bytes} bytes");
+                }
             }
             Ok(res.exit_code)
         }
@@ -476,6 +488,7 @@ fn run(cli: Cli) -> Result<i32> {
             workspace,
             timeout,
             max_mem_mb,
+            max_output_bytes,
             max_procs,
             max_cpu,
             ro,
@@ -511,6 +524,7 @@ fn run(cli: Cli) -> Result<i32> {
             }
             let opts = SandboxOptions {
                 workspace: ws_dir,
+                max_output_bytes,
                 timeout_ms: timeout,
                 memory_limit_mb: Some(max_mem_mb),
                 max_processes: Some(max_procs),
@@ -546,6 +560,9 @@ fn run(cli: Cli) -> Result<i32> {
             } else {
                 print!("{}", res.stdout);
                 eprint!("{}", res.stderr);
+                if res.output_truncated {
+                    eprintln!("winbelt: output truncated at {max_output_bytes} bytes");
+                }
                 if let Some(ref audit) = res.audit
                     && (!audit.created.is_empty()
                         || !audit.modified.is_empty()

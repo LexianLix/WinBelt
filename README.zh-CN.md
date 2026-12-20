@@ -22,7 +22,7 @@
 
 ## 为什么需要 WinBelt？
 
-Claude Code、Codex、Cursor、Antigravity、Gemini CLI 在 macOS / Linux 上如鱼得水，到了 Windows 却高频翻车。**WinBelt** 用一个 **2.71 MB** 零依赖纯 Rust 单文件，为 Windows 上的 AI Agent 补齐 **三大核心能力**：
+Claude Code、Codex、Cursor、Antigravity、Gemini CLI 在 macOS / Linux 上如鱼得水，到了 Windows 却高频翻车。**WinBelt** 用一个 **~2.74 MiB** 零依赖纯 Rust 单文件，为 Windows 上的 AI Agent 补齐 **三大核心能力**：
 
 | 核心能力 | 解决的 Windows 痛点 | 核心命令 |
 |---|---|---|
@@ -35,6 +35,20 @@ Claude Code、Codex、Cursor、Antigravity、Gemini CLI 在 macOS / Linux 上如
 ---
 
 ## 实测性能（Benchmark）
+
+### v0.4.0 流式管道实测
+
+Windows 本机 Release 构建，每项预热 1 次、测量 5 次。吞吐量包含 Python 生产者启动和 `wc -c` 字节校验。峰值工作集取 WinBelt 主进程的最大值，不含 Python 子进程。首行测试中生产者输出第一行后暂停 500 ms。
+
+| 指标 | v0.3.2 | v0.4.0 |
+|---|---:|---:|
+| 64 MiB 吞吐量中位数 | 327.7 MiB/s | 716.7 MiB/s |
+| 64 MiB 主进程峰值工作集 | 266.25 MiB | 10.17 MiB |
+| 首行延迟中位数 | 570.8 ms | 60.1 ms |
+
+复测命令为 `cargo build --release --bin winbelt` 和 `python scripts/bench-stream.py --baseline PATH_TO_OLD_EXE`。省略 `--baseline PATH_TO_OLD_EXE` 可单独测当前版本。
+
+### v0.3.1 历史数据
 
 基于 Windows 11 x64 使用 [scripts/bench.ps1](scripts/bench.ps1) 实测（**每项 15 次采样 + 2 次预热**，计时前校验各工具输出等价与退出码为 0，`winbelt.exe` v0.3.1 体积 = **2.71 MB**）：
 
@@ -59,11 +73,11 @@ cargo install winbelt
 
 ### 方式二：手动下载 Release 并校验 SHA256（适合安全敏感 / 离线环境）
 
-1. 从 [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest) 下载 `winbelt-v0.3.2-x86_64-pc-windows-msvc.zip` 与 `SHA256SUMS.txt`。
+1. 从 [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest) 下载 `winbelt-v0.4.0-x86_64-pc-windows-msvc.zip` 与 `SHA256SUMS.txt`。
 2. 解压前先核对哈希值：
 
 ```powershell
-Get-FileHash .\winbelt-v0.3.2-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\winbelt-v0.4.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 # 对照同一版本 SHA256SUMS.txt 中对应 ZIP 的哈希值。
 Get-Content .\SHA256SUMS.txt
 ```
@@ -100,7 +114,18 @@ winbelt exec 'echo "{\"agent\":\"winbelt\",\"tools\":18}" | jq -r ".agent"'
 
 内置纯 Rust 命令：`grep`、`find`、`jq`、`diff`、`base64`、`xargs`、`rm -rf`（遇 `os error 32` 自动触发 `RmGetList` 诊断）、`head`、`tail`、`cat`、`wc`、`sed`、`sort`、`uniq`、`cut`、`tr`、`tee`、`stat`、`date`、`mktemp`、`which`、`lsof`、`kill`、`pbcopy`、`pbpaste`、`open`。所有外部命令均运行在 Win32 Job Object（`KILL_ON_JOB_CLOSE`）下并强制 UTF-8 解码（无损回退 GB18030 / CP1252）。
 
-外部程序之间的管道和文件重定向保留原始字节，仍会缓冲完整输出。文本内置命令、终端和 JSON 使用文本解码。命令链、管道和 `xargs` 共用超时预算。内置命令在阶段边界检查超时。
+### 流式管道与输出上限
+
+普通 `exec` 实时转发输出。外部程序和常用内置命令通过 Windows 匿名管道并发执行。下游读取慢时，系统会阻塞上游写入。支持流式处理的命令包括普通 `cat`、单输入 `head`、`wc -l`、`wc -c`、`seq`、标准输入模式的 `grep` 和 ASCII `tr`。管道最多 128 个阶段，各自使用独立的工作目录和环境，共享超时预算。
+
+```powershell
+winbelt exec 'seq 1000000 | grep 123 | head -n 3'
+winbelt exec --json --max-output-bytes 1024 'seq 10000'
+```
+
+`exec` 和 `box` 默认给整个脚本的 stdout 和 stderr 合计分配 8 MiB，设为 0 可丢弃输出。MCP 使用 `max_output_bytes`。超限后继续排空管道，保留命令退出码，JSON 和 MCP 返回 `output_truncated: true`，普通 CLI 在 stderr 提示。中间管道和文件重定向不计入额度。需要完整结果时可用 `winbelt exec 'seq 1000000 > result.txt'`。
+
+这个上限只控制输出，不限制整个进程的内存。需要完整标准输入的命令（如 `sort`、`jq` 和 `xargs`）最多读取 8 MiB，超限时返回错误。流式 `grep` 的单行上限为 8 MiB。文件型和其他非流式内置命令可能额外分配工作内存。
 
 ### 2. Isolate — 内核级 AppContainer 沙箱与安全快照回滚
 
@@ -195,7 +220,7 @@ winbelt ctl notify "WinBelt" "Build & tests passed!"
 ## 项目架构与路线图
 
 ```text
-winbelt.exe (2.71 MB — CLI + 18 工具统一 MCP Server + Claude Hook 引擎)
+winbelt.exe (~2.74 MiB — CLI + 18 工具统一 MCP Server + Claude Hook 引擎)
 ├── winbelt-core     Win32 Job Objects、Restart Manager (RmGetList)、IP Helper 端口、UTF-8 与 POSIX 路径
 ├── winbelt-shell    原生 POSIX 解析器（&& / || / 管道 / 重定向 / glob）+ 纯 Rust Unix/macOS 内建命令
 ├── winbelt-sandbox  内核 AppContainer（ACL 缓存）、安全快照/回滚、双向 ConPTY + Named Pipe、Hooks、mcp-wrap、doctor
@@ -203,9 +228,9 @@ winbelt.exe (2.71 MB — CLI + 18 工具统一 MCP Server + Claude Hook 引擎)
 └── winbelt-cli      统一 CLI（全局 --json）、18 工具 MCP stdio Server、多客户端自动接入
 ```
 
+- **`v0.4.0`**：Shell 引擎升级为真正 OS 级流式管道、背压控制与可配置输出上限。
 - **`v0.3.2`** — 共享命令超时预算，修复外部程序间管道及重定向的字节损坏，统一 CLI 错误 JSON，强制安装校验，并按进程树判断 TCP 就绪状态。
 - **`v0.3.1`**：工作区作用域回滚、不完整快照禁止自动删文件、回滚 `--dry-run`、36/36 测试全绿、15 次采样 P95 与 30 步 Agent 工作流实测。
-- **`v0.4.0`**：Shell 引擎升级为真正 OS 级流式管道、背压控制与可配置输出上限。
 - **`v0.5.0`**：完善沙箱权限矩阵与隔离边界安全文档。
 - **`v1.0.0`**：稳定 CLI / MCP JSON 契约与长期兼容性承诺。
 

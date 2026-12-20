@@ -1,24 +1,27 @@
 use crate::builtins::{BuiltinContext, is_builtin, resolve_executable, run_builtin};
 use crate::parser::{
-    ChainOp, Pipeline, RedirectKind, SimpleCommand, expand_word_preserving_glob_escapes,
-    finalize_word, parse_command_list,
+    ChainOp, Pipeline, SimpleCommand, expand_word_preserving_glob_escapes, finalize_word,
+    parse_command_list,
 };
 use crate::{ExecOptions, ExecResult};
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
+#[path = "stream.rs"]
+mod stream;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
+use stream::Ports;
 use winbelt_core::Result;
 use winbelt_core::encoding::{decode_windows_bytes, normalize_newlines, utf8_env_overrides};
 use winbelt_core::job::ProcessJob;
 use winbelt_core::lock::FileLockHolder;
-use winbelt_core::path::{
-    is_within_dir, strip_verbatim_prefix, to_extended_length_path, translate_posix_path,
-};
+use winbelt_core::path::{strip_verbatim_prefix, translate_posix_path};
 
 /// Win32 `CREATE_NO_WINDOW` flag so child processes never flash black console windows.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -32,6 +35,8 @@ pub fn execute_script(script: &str, opts: &ExecOptions) -> Result<ExecResult> {
 
     let mut cwd = opts.cwd.clone();
     let mut env = opts.env.clone();
+    let mut budget = opts.max_output_bytes;
+    let mut output_truncated = false;
     let mut stdout_acc = String::new();
     let mut stderr_acc = String::new();
     let mut locks_acc: Vec<FileLockHolder> = Vec::new();
@@ -58,15 +63,46 @@ pub fn execute_script(script: &str, opts: &ExecOptions) -> Result<ExecResult> {
             if expired(deadline) {
                 timed_out = true;
                 last_status = 124;
-                stderr_acc.push_str("winbelt: command timed out\n");
+                winbelt_core::capture::append(
+                    &mut stderr_acc,
+                    b"winbelt: command timed out\n",
+                    &mut budget,
+                    &mut output_truncated,
+                );
                 break;
             }
 
-            let pipe_out =
-                run_pipeline(&pipeline, &mut cwd, &mut env, last_status, opts, deadline)?;
-
-            stdout_acc.push_str(&decode_windows_bytes(&pipe_out.stdout));
-            stderr_acc.push_str(&decode_windows_bytes(&pipe_out.stderr));
+            let (pipe_out, out, err) =
+                stream::capture(budget, opts.live_output, |stdout, stderr| {
+                    run_pipeline(
+                        &pipeline,
+                        &mut cwd,
+                        &mut env,
+                        last_status,
+                        opts,
+                        deadline,
+                        (stdout, stderr),
+                    )
+                })?;
+            if opts.live_output {
+                budget -= out.forwarded + err.forwarded;
+            }
+            output_truncated |= out.truncated || err.truncated;
+            winbelt_core::capture::append(
+                &mut stdout_acc,
+                &out.bytes,
+                &mut budget,
+                &mut output_truncated,
+            );
+            winbelt_core::capture::append(
+                &mut stderr_acc,
+                &err.bytes,
+                &mut budget,
+                &mut output_truncated,
+            );
+            if output_truncated {
+                budget = 0;
+            }
             locks_acc.extend(pipe_out.lock_diagnostics);
             last_status = pipe_out.exit_code;
             if pipe_out.timed_out {
@@ -82,6 +118,7 @@ pub fn execute_script(script: &str, opts: &ExecOptions) -> Result<ExecResult> {
     }
 
     Ok(ExecResult {
+        output_truncated,
         exit_code: last_status,
         stdout: stdout_acc,
         stderr: stderr_acc,
@@ -99,18 +136,21 @@ fn expired(deadline: Option<Instant>) -> bool {
 #[derive(Default)]
 struct StageOutput {
     exit_code: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
     timed_out: bool,
     lock_diagnostics: Vec<FileLockHolder>,
 }
 
-impl StageOutput {
-    fn timeout(&mut self) {
-        self.timed_out = true;
-        self.exit_code = 124;
-        self.stderr
-            .extend_from_slice(b"winbelt: command timed out\n");
+struct Stage<'a> {
+    ports: Ports,
+    opts: &'a ExecOptions,
+    deadline: Option<Instant>,
+    index: usize,
+    stop_before: &'a AtomicUsize,
+}
+
+impl Stage<'_> {
+    fn cancelled(&self) -> bool {
+        self.index < self.stop_before.load(Ordering::Acquire)
     }
 }
 
@@ -121,35 +161,101 @@ fn run_pipeline(
     last_status: i32,
     opts: &ExecOptions,
     deadline: Option<Instant>,
+    sinks: (File, File),
 ) -> Result<StageOutput> {
-    let mut result = StageOutput::default();
-    for cmd in &pipeline.commands {
-        if expired(deadline) {
-            result.timeout();
-            break;
+    let (stdout, mut stderr) = sinks;
+    let stop_before = AtomicUsize::new(0);
+    if pipeline.commands.len() > 128 {
+        return Err(std::io::Error::other("pipeline exceeds 128 stages").into());
+    }
+    let mut input = File::open("NUL")?;
+    let mut stages = Vec::new();
+    // Build every edge before starting workers. No parent copy of a pipe may
+    // survive the handoff: otherwise EOF and broken-pipe delivery can deadlock.
+    for (index, cmd) in pipeline.commands.iter().enumerate() {
+        let (next, output) = if index + 1 == pipeline.commands.len() {
+            (File::open("NUL")?, stdout.try_clone()?)
+        } else {
+            stream::pipe()?
+        };
+        stages.push((
+            cmd,
+            Stage {
+                ports: Ports {
+                    input,
+                    output,
+                    error: stderr.try_clone()?,
+                },
+                opts,
+                deadline,
+                index,
+                stop_before: &stop_before,
+            },
+        ));
+        input = next;
+    }
+    drop(stdout);
+    let mut result = thread::scope(|scope| -> Result<StageOutput> {
+        let mut workers = Vec::new();
+        let mut result = StageOutput::default();
+        let single = stages.len() == 1;
+        for (cmd, mut stage) in stages {
+            if single {
+                return run_stage(cmd, cwd, env, last_status, &mut stage);
+            }
+            // A pipeline stage has subshell-local cwd/environment.
+            let (mut dir, mut vars) = (cwd.clone(), env.clone());
+            workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                run_stage(cmd, &mut dir, &mut vars, last_status, &mut stage)
+            })?);
         }
-        let stage = run_simple_command(cmd, &result.stdout, cwd, env, last_status, opts, deadline)?;
-        result.stderr.extend(stage.stderr);
-        result.lock_diagnostics.extend(stage.lock_diagnostics);
-        result.stdout = stage.stdout;
-        result.exit_code = stage.exit_code;
-        if stage.timed_out || expired(deadline) {
-            result.timeout();
-            break;
+        for worker in workers {
+            let stage = worker
+                .join()
+                .map_err(|_| std::io::Error::other("pipeline worker panicked"))??;
+            result.exit_code = stage.exit_code;
+            result.timed_out |= stage.timed_out;
+            result.lock_diagnostics.extend(stage.lock_diagnostics);
         }
+        Ok(result)
+    })?;
+    if result.timed_out || expired(deadline) {
+        result.timed_out = true;
+        result.exit_code = 124;
+        writeln!(stderr, "winbelt: command timed out")?;
     }
     Ok(result)
 }
 
-fn run_simple_command(
+fn run_stage(
     cmd: &SimpleCommand,
-    incoming_stdin: &[u8],
     cwd: &mut PathBuf,
     env: &mut BTreeMap<String, String>,
     last_status: i32,
-    opts: &ExecOptions,
-    deadline: Option<Instant>,
+    stage: &mut Stage<'_>,
 ) -> Result<StageOutput> {
+    match run_simple_command(cmd, cwd, env, last_status, stage) {
+        Err(winbelt_core::WinBeltError::Io(e)) => {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = writeln!(stage.ports.error, "winbelt: {e}");
+            }
+            Ok(StageOutput {
+                exit_code: 1,
+                ..Default::default()
+            })
+        }
+        other => other,
+    }
+}
+
+fn run_simple_command(
+    cmd: &SimpleCommand,
+    cwd: &mut PathBuf,
+    env: &mut BTreeMap<String, String>,
+    last_status: i32,
+    stage: &mut Stage<'_>,
+) -> Result<StageOutput> {
+    let opts = stage.opts;
     // Expand inline assignments
     let mut local_env = env.clone();
     let expanded_assigns: Vec<(String, String)> = cmd
@@ -162,47 +268,30 @@ fn run_simple_command(
     }
 
     // Open redirects before running a command, so failures participate in && and ||.
-    let mut input = None;
-    let mut outputs = Outputs::default();
     for r in &cmd.redirects {
         let target = finalize_word(&r.target, &local_env, last_status);
         let path = translate_posix_path(&target, cwd);
-        let opened = if r.kind == RedirectKind::Stdin {
-            if is_null(&path) {
-                input = Some(Vec::new());
-                Ok(())
-            } else {
-                std::fs::read(to_extended_length_path(&path)).map(|bytes| input = Some(bytes))
-            }
-        } else {
-            outputs.open(&r.kind, &path, opts)
-        };
-        if let Err(e) = opened {
+        if let Err(e) = stage.ports.open(&r.kind, &path, opts) {
+            writeln!(
+                stage.ports.error,
+                "winbelt: redirect {}: {e}",
+                path.display()
+            )?;
             return Ok(StageOutput {
                 exit_code: 1,
-                stderr: format!("winbelt: redirect {}: {e}\n", path.display()).into_bytes(),
                 ..Default::default()
             });
         }
     }
-    let stdin_data = input.as_deref().unwrap_or(incoming_stdin);
-    if expired(deadline) {
-        let mut result = StageOutput::default();
-        result.timeout();
-        return Ok(result);
+    if expired(stage.deadline) || stage.cancelled() {
+        return Ok(StageOutput::default());
     }
     // Pure assignment without command persists into shell session env (`FOO=bar`).
     if cmd.argv.is_empty() {
         for (k, v) in expanded_assigns {
             env.insert(k, v);
         }
-        return Ok(StageOutput {
-            exit_code: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            timed_out: false,
-            lock_diagnostics: Vec::new(),
-        });
+        return Ok(StageOutput::default());
     }
 
     let mut argv: Vec<String> = Vec::with_capacity(cmd.argv.len());
@@ -217,52 +306,86 @@ fn run_simple_command(
     let prog = &argv[0];
     let args = &argv[1..];
 
-    let mut stage = if prog == "xargs" {
-        run_xargs(
-            args,
-            &decode_windows_bytes(stdin_data),
-            cwd,
-            &local_env,
-            opts,
-            deadline,
-        )?
-    } else if is_builtin(prog) {
-        let mut bctx = BuiltinContext {
-            cwd,
-            env: if cmd.assignments.is_empty() {
-                env
-            } else {
-                &mut local_env
-            },
-            stdin: &decode_windows_bytes(stdin_data),
-            write_root: opts.write_root.as_deref(),
-            read_only: opts.read_only,
-        };
-        let out = run_builtin(prog, args, &mut bctx);
-        StageOutput {
-            exit_code: out.exit_code,
-            stdout: out.stdout.into_bytes(),
-            stderr: out.stderr.into_bytes(),
-            timed_out: false,
-            lock_diagnostics: out.lock_diagnostics,
+    if !is_builtin(prog) && prog != "xargs" {
+        return run_external(prog, args, cwd, &local_env, stage);
+    }
+    if let Some(code) = stream::builtin(prog, args, cwd, stage)? {
+        return Ok(StageOutput {
+            exit_code: code,
+            ..Default::default()
+        });
+    }
+    // Whole-input transforms never consume an unbounded intermediate stream.
+    let mut data = Vec::new();
+    if !matches!(
+        prog.as_str(),
+        "echo"
+            | "printf"
+            | "pwd"
+            | "export"
+            | "cd"
+            | "true"
+            | "false"
+            | "unset"
+            | "env"
+            | "ls"
+            | "find"
+            | "seq"
+    ) {
+        (&stage.ports.input)
+            .take(stream::BUFFER_LIMIT + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > stream::BUFFER_LIMIT {
+            stage.stop_before.fetch_max(stage.index, Ordering::Release);
+            writeln!(
+                stage.ports.error,
+                "winbelt: {prog}: buffered input exceeds 8 MiB"
+            )?;
+            return Ok(StageOutput {
+                exit_code: 1,
+                ..Default::default()
+            });
         }
-    } else {
-        run_external(prog, args, stdin_data, cwd, &local_env, opts, deadline)?
+    }
+    let stdin = decode_windows_bytes(&data);
+    if prog == "xargs" {
+        stage.ports.input = File::open("NUL")?;
+        return run_xargs(args, &stdin, cwd, &local_env, stage);
+    }
+    let mut ctx = BuiltinContext {
+        cwd,
+        env: if cmd.assignments.is_empty() {
+            env
+        } else {
+            &mut local_env
+        },
+        stdin: &stdin,
+        write_root: opts.write_root.as_deref(),
+        read_only: opts.read_only,
     };
+    stage.ports.emit(run_builtin(prog, args, &mut ctx))
+}
 
-    outputs.write(&mut stage);
-    Ok(stage)
+impl Ports {
+    fn emit(&mut self, out: crate::builtins::BuiltinOutput) -> Result<StageOutput> {
+        self.output.write_all(out.stdout.as_bytes())?;
+        self.error.write_all(out.stderr.as_bytes())?;
+        Ok(StageOutput {
+            exit_code: out.exit_code,
+            lock_diagnostics: out.lock_diagnostics,
+            timed_out: false,
+        })
+    }
 }
 
 fn run_external(
     prog: &str,
     args: &[String],
-    stdin_data: &[u8],
     cwd: &Path,
     env: &BTreeMap<String, String>,
-    opts: &ExecOptions,
-    deadline: Option<Instant>,
+    stage: &mut Stage<'_>,
 ) -> Result<StageOutput> {
+    let opts = stage.opts;
     let resolved = resolve_executable(prog, env);
     let mut command = match resolved {
         Some(ref exe_path) => {
@@ -283,27 +406,19 @@ fn run_external(
             }
         }
         None => {
+            writeln!(stage.ports.error, "winbelt: command not found: {prog}")?;
             return Ok(StageOutput {
                 exit_code: 127,
-                stdout: Vec::new(),
-                stderr: format!("winbelt: command not found: {prog}\n").into_bytes(),
-                timed_out: false,
-                lock_diagnostics: Vec::new(),
+                ..Default::default()
             });
         }
     };
-
     command
         .current_dir(cwd)
-        .stdin(if stdin_data.is_empty() {
-            Stdio::null()
-        } else {
-            Stdio::piped()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(stage.ports.input.try_clone()?)
+        .stdout(stage.ports.output.try_clone()?)
+        .stderr(stage.ports.error.try_clone()?)
         .creation_flags(CREATE_NO_WINDOW);
-
     for (k, v) in utf8_env_overrides() {
         command.env(k, v);
     }
@@ -317,188 +432,38 @@ fn run_external(
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
+            writeln!(stage.ports.error, "winbelt: failed to spawn '{prog}': {e}")?;
             return Ok(StageOutput {
                 exit_code: 126,
-                stdout: Vec::new(),
-                stderr: format!("winbelt: failed to spawn '{prog}': {e}\n").into_bytes(),
-                timed_out: false,
-                lock_diagnostics: Vec::new(),
+                ..Default::default()
             });
         }
     };
-
-    // Assign process handle to Job Object immediately.
-    let _ = job.assign_raw_handle(child.as_raw_handle());
-
-    // Pipe stdin in background thread if non-empty
-    if !stdin_data.is_empty()
-        && let Some(mut stdin_pipe) = child.stdin.take()
-    {
-        let owned = stdin_data.to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin_pipe.write_all(&owned);
-        });
+    drop(command);
+    if let Err(e) = job.assign_raw_handle(child.as_raw_handle()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
     }
-
-    // Drain stdout and stderr concurrently to avoid pipe buffer deadlocks.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(StageOutput {
+                exit_code: status.code().unwrap_or(1),
+                ..Default::default()
+            });
         }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
+        let timed_out = expired(stage.deadline);
+        if timed_out || stage.cancelled() {
+            let _ = job.terminate(124);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(StageOutput {
+                exit_code: 124,
+                timed_out,
+                ..Default::default()
+            });
         }
-        buf
-    });
-
-    let mut timed_out = false;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
-            Ok(None) => {
-                if let Some(dl) = deadline
-                    && Instant::now() >= dl
-                {
-                    timed_out = true;
-                    let _ = job.terminate(124);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 124;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break 1,
-        }
-    };
-
-    // Ensure any stray background children spawned by the command are killed cleanly.
-    let _ = job.terminate(exit_code as u32);
-    drop(job);
-
-    let raw_out = out_thread.join().unwrap_or_default();
-    let raw_err = err_thread.join().unwrap_or_default();
-
-    Ok(StageOutput {
-        exit_code,
-        stdout: raw_out,
-        stderr: raw_err,
-        timed_out,
-        lock_diagnostics: Vec::new(),
-    })
-}
-
-fn is_null(path: &Path) -> bool {
-    path.to_string_lossy().eq_ignore_ascii_case("NUL")
-}
-
-#[derive(Clone, Copy)]
-enum Sink {
-    Stdout,
-    Stderr,
-    Null,
-    File(usize),
-}
-
-struct Outputs {
-    stdout: Sink,
-    stderr: Sink,
-    files: Vec<std::fs::File>,
-}
-
-impl Default for Outputs {
-    fn default() -> Self {
-        Self {
-            stdout: Sink::Stdout,
-            stderr: Sink::Stderr,
-            files: Vec::new(),
-        }
-    }
-}
-
-impl Outputs {
-    fn open(
-        &mut self,
-        kind: &RedirectKind,
-        path: &Path,
-        opts: &ExecOptions,
-    ) -> std::io::Result<()> {
-        use RedirectKind::*;
-        if *kind == StderrToStdout {
-            self.stderr = self.stdout;
-            return Ok(());
-        }
-        let sink = if is_null(path) {
-            Sink::Null
-        } else {
-            if opts.read_only {
-                return Err(std::io::Error::other(
-                    "redirect write denied in read-only mode",
-                ));
-            }
-            if opts
-                .write_root
-                .as_ref()
-                .is_some_and(|root| !is_within_dir(path, root))
-            {
-                return Err(std::io::Error::other(
-                    "redirect outside workspace root denied",
-                ));
-            }
-            let append = matches!(kind, StdoutAppend | StderrAppend);
-            self.files.push(
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .append(append)
-                    .truncate(!append)
-                    .open(to_extended_length_path(path))?,
-            );
-            Sink::File(self.files.len() - 1)
-        };
-        match kind {
-            StdoutTrunc | StdoutAppend => self.stdout = sink,
-            StderrTrunc | StderrAppend => self.stderr = sink,
-            BothTrunc => {
-                self.stdout = sink;
-                self.stderr = sink;
-            }
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, stage: &mut StageOutput) {
-        if self.files.is_empty()
-            && matches!((self.stdout, self.stderr), (Sink::Stdout, Sink::Stderr))
-        {
-            return;
-        }
-        for (sink, data) in [
-            (self.stdout, std::mem::take(&mut stage.stdout)),
-            (self.stderr, std::mem::take(&mut stage.stderr)),
-        ] {
-            match sink {
-                Sink::Stdout => stage.stdout.extend(data),
-                Sink::Stderr => stage.stderr.extend(data),
-                Sink::Null => (),
-                Sink::File(idx) => {
-                    if let Err(e) = self.files[idx].write_all(&data) {
-                        stage.exit_code = 1;
-                        stage
-                            .stderr
-                            .extend(format!("winbelt: redirect write failed: {e}\n").bytes());
-                    }
-                }
-            }
-        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -576,9 +541,9 @@ fn run_xargs(
     stdin_data: &str,
     cwd: &mut PathBuf,
     env: &BTreeMap<String, String>,
-    opts: &ExecOptions,
-    deadline: Option<Instant>,
+    stage: &mut Stage<'_>,
 ) -> Result<StageOutput> {
+    let opts = stage.opts;
     let mut replace_str: Option<String> = None;
     let mut max_args: Option<usize> = None;
     let mut no_run_if_empty = false;
@@ -633,39 +598,37 @@ fn run_xargs(
     };
 
     if items.is_empty() && no_run_if_empty {
-        return Ok(StageOutput {
-            exit_code: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            timed_out: false,
-            lock_diagnostics: Vec::new(),
-        });
+        return Ok(StageOutput::default());
     }
 
-    let mut invocations: Vec<Vec<String>> = Vec::new();
-    if let Some(ref ph) = replace_str {
-        for item in &items {
-            let expanded = template
-                .iter()
-                .map(|t| t.replace(ph, item))
-                .collect::<Vec<_>>();
-            invocations.push(expanded);
-        }
-    } else if let Some(chunk_size) = max_args {
-        for chunk in items.chunks(chunk_size) {
-            let mut full = template.clone();
-            full.extend(chunk.iter().cloned());
-            invocations.push(full);
-        }
+    // Build only one invocation at a time, even for a large -I template.
+    let size = if replace_str.is_some() {
+        1
     } else {
-        let mut full = template.clone();
-        full.extend(items);
-        invocations.push(full);
-    }
+        max_args.unwrap_or(items.len().max(1))
+    };
+    let invocations = items
+        .chunks(size)
+        .map(|chunk| {
+            if let Some(ph) = &replace_str {
+                template.iter().map(|t| t.replace(ph, &chunk[0])).collect()
+            } else {
+                let mut full = template.clone();
+                full.extend_from_slice(chunk);
+                full
+            }
+        })
+        .chain(
+            (items.is_empty() && replace_str.is_none() && max_args.is_none())
+                .then(|| template.clone()),
+        );
 
     let mut result = StageOutput::default();
     for argv in invocations {
-        if expired(deadline) {
+        if stage.cancelled() {
+            break;
+        }
+        if expired(stage.deadline) {
             result.timed_out = true;
             break;
         }
@@ -675,7 +638,12 @@ fn run_xargs(
         let prog = &argv[0];
         let sub_args = &argv[1..];
         let mut env_clone = env.clone();
-        let res = if is_builtin(prog) {
+        let res = if let Some(code) = stream::builtin(prog, sub_args, cwd, stage)? {
+            StageOutput {
+                exit_code: code,
+                ..Default::default()
+            }
+        } else if is_builtin(prog) {
             let mut bctx = BuiltinContext {
                 cwd,
                 env: &mut env_clone,
@@ -683,19 +651,10 @@ fn run_xargs(
                 write_root: opts.write_root.as_deref(),
                 read_only: opts.read_only,
             };
-            let out = run_builtin(prog, sub_args, &mut bctx);
-            StageOutput {
-                exit_code: out.exit_code,
-                stdout: out.stdout.into_bytes(),
-                stderr: out.stderr.into_bytes(),
-                timed_out: false,
-                lock_diagnostics: out.lock_diagnostics,
-            }
+            stage.ports.emit(run_builtin(prog, sub_args, &mut bctx))?
         } else {
-            run_external(prog, sub_args, b"", cwd, &env_clone, opts, deadline)?
+            run_external(prog, sub_args, cwd, &env_clone, stage)?
         };
-        result.stdout.extend(res.stdout);
-        result.stderr.extend(res.stderr);
         result.lock_diagnostics.extend(res.lock_diagnostics);
         if res.exit_code != 0 {
             result.exit_code = res.exit_code;

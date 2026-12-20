@@ -691,7 +691,21 @@ fn b_wc(args: &[String], ctx: &BuiltinContext<'_>) -> BuiltinOutput {
     }
 }
 
-fn b_grep(args: &[String], ctx: &BuiltinContext<'_>, default_fixed: bool) -> BuiltinOutput {
+pub(crate) struct Grep {
+    pub regex: regex::Regex,
+    pub invert: bool,
+    pub line_numbers: bool,
+    pub count_only: bool,
+    pub recursive: bool,
+    pub targets: Vec<PathBuf>,
+    files_only: bool,
+}
+
+pub(crate) fn parse_grep(
+    args: &[String],
+    cwd: &Path,
+    default_fixed: bool,
+) -> Result<Grep, BuiltinOutput> {
     let mut ignore_case = false;
     let mut line_numbers = false;
     let mut recursive = false;
@@ -730,17 +744,17 @@ fn b_grep(args: &[String], ctx: &BuiltinContext<'_>, default_fixed: bool) -> Bui
         } else if pattern.is_none() {
             pattern = Some(a.clone());
         } else {
-            targets.push(ctx.resolve(a));
+            targets.push(translate_posix_path(a, cwd));
         }
         i += 1;
     }
 
     let Some(raw_pat) = pattern else {
-        return BuiltinOutput {
+        return Err(BuiltinOutput {
             exit_code: 2,
             stderr: "grep: missing search pattern\n".to_owned(),
             ..Default::default()
-        };
+        });
     };
 
     let pat_str = if fixed {
@@ -760,14 +774,38 @@ fn b_grep(args: &[String], ctx: &BuiltinContext<'_>, default_fixed: bool) -> Bui
     {
         Ok(r) => r,
         Err(e) => {
-            return BuiltinOutput {
+            return Err(BuiltinOutput {
                 exit_code: 2,
                 stderr: format!("grep: invalid regex: {e}\n"),
                 ..Default::default()
-            };
+            });
         }
     };
 
+    Ok(Grep {
+        regex,
+        invert,
+        line_numbers,
+        count_only,
+        recursive,
+        targets,
+        files_only,
+    })
+}
+
+fn b_grep(args: &[String], ctx: &BuiltinContext<'_>, default_fixed: bool) -> BuiltinOutput {
+    let Grep {
+        regex,
+        invert,
+        line_numbers,
+        count_only,
+        recursive,
+        mut targets,
+        files_only,
+    } = match parse_grep(args, ctx.cwd, default_fixed) {
+        Ok(config) => config,
+        Err(e) => return e,
+    };
     let mut out = String::new();
     let mut err = String::new();
     let mut total_matches = 0usize;
@@ -1150,7 +1188,7 @@ fn parse_field_list(spec: &str) -> Vec<usize> {
     out
 }
 
-fn expand_tr_set(raw: &str) -> Vec<char> {
+pub(crate) fn expand_tr_set(raw: &str) -> Vec<char> {
     let chars: Vec<char> = unescape_c(raw).chars().collect();
     let mut out = Vec::with_capacity(chars.len());
     let mut i = 0;

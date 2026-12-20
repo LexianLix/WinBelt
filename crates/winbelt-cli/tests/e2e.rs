@@ -487,7 +487,7 @@ fn rollback_cli_stays_in_current_workspace_and_previews_changes() {
 #[test]
 fn shared_deadline_covers_pipelines_and_xargs() {
     for command in [
-        r#"python -c "import time; time.sleep(.65)" | python -c "import time; time.sleep(.65)""#,
+        r#"python -c "import time; time.sleep(2)" | python -c "import time; time.sleep(.65)""#,
         r#"echo a b | xargs -n 1 python -c "import time; time.sleep(.65)""#,
     ] {
         let out = Command::new(bin())

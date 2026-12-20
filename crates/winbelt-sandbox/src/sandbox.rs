@@ -1,12 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
-use winbelt_core::encoding::{decode_windows_bytes, normalize_newlines, utf8_env_overrides};
+use winbelt_core::encoding::{normalize_newlines, utf8_env_overrides};
 use winbelt_core::job::{JobLimits, ProcessJob};
 use winbelt_core::path::strip_verbatim_prefix;
 use winbelt_core::{Result, WinBeltError};
@@ -29,6 +28,7 @@ use windows::core::{PCWSTR, PWSTR};
 pub struct SandboxOptions {
     pub workspace: PathBuf,
     pub timeout_ms: u64,
+    pub max_output_bytes: usize,
     pub memory_limit_mb: Option<u64>,
     pub max_processes: Option<u32>,
     pub cpu_max_percent: Option<u32>,
@@ -52,6 +52,7 @@ impl Default for SandboxOptions {
         Self {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             timeout_ms: 60_000,
+            max_output_bytes: winbelt_shell::DEFAULT_OUTPUT_BYTES,
             memory_limit_mb: Some(1024),
             max_processes: Some(32),
             cpu_max_percent: None,
@@ -80,6 +81,8 @@ pub struct SandboxResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default)]
+    pub output_truncated: bool,
     pub timed_out: bool,
     pub duration_ms: u64,
     pub workspace: String,
@@ -135,6 +138,7 @@ pub fn run_sandboxed_shell(script: &str, opts: &SandboxOptions) -> Result<Sandbo
         cwd: workspace.clone(),
         env,
         timeout_ms: Some(opts.timeout_ms),
+        max_output_bytes: opts.max_output_bytes,
         job_limits: JobLimits {
             memory_limit_bytes: opts.memory_limit_mb.map(|mb| (mb as usize) * 1024 * 1024),
             max_processes: opts.max_processes,
@@ -142,7 +146,7 @@ pub fn run_sandboxed_shell(script: &str, opts: &SandboxOptions) -> Result<Sandbo
         },
         write_root: Some(workspace.clone()),
         read_only: opts.read_only,
-        normalize_crlf: true,
+        ..Default::default()
     };
 
     let res = run_command_str(script, &exec_opts)?;
@@ -155,6 +159,7 @@ pub fn run_sandboxed_shell(script: &str, opts: &SandboxOptions) -> Result<Sandbo
         stdout: res.stdout,
         stderr: res.stderr,
         timed_out: res.timed_out,
+        output_truncated: res.output_truncated,
         duration_ms: started.elapsed().as_millis() as u64,
         workspace: workspace.display().to_string(),
         isolation_mode: if opts.read_only {
@@ -234,15 +239,9 @@ pub fn run_sandboxed_exec(
         cpu_max_percent: opts.cpu_max_percent,
     };
 
-    let (exit_code, stdout, stderr, timed_out, mode) = if opts.restricted_token {
+    let (exit_code, stdout, stderr, timed_out, output_truncated, mode) = if opts.restricted_token {
         const STATUS_DLL_INIT_FAILED: i32 = -1073741502; // 0xC0000142 on non-interactive Window Stations
-        match spawn_with_restricted_token(
-            &cmdline,
-            &workspace,
-            &env_map,
-            &job_limits,
-            opts.timeout_ms,
-        ) {
+        match spawn_with_restricted_token(&cmdline, &workspace, &env_map, &job_limits, opts) {
             Ok(out)
                 if !(out.0 == STATUS_DLL_INIT_FAILED && out.1.is_empty() && out.2.is_empty()) =>
             {
@@ -251,6 +250,7 @@ pub fn run_sandboxed_exec(
                     out.1,
                     out.2,
                     out.3,
+                    out.4,
                     "restricted-token+job-object".to_owned(),
                 )
             }
@@ -286,6 +286,7 @@ pub fn run_sandboxed_exec(
         stdout: normalize_newlines(&stdout),
         stderr: normalize_newlines(&stderr),
         timed_out,
+        output_truncated,
         duration_ms: started.elapsed().as_millis() as u64,
         workspace: workspace.display().to_string(),
         isolation_mode: mode,
@@ -299,8 +300,9 @@ fn spawn_with_restricted_token(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     limits: &JobLimits,
-    timeout_ms: u64,
-) -> Result<(i32, String, String, bool)> {
+    opts: &SandboxOptions,
+) -> Result<(i32, String, String, bool, bool)> {
+    let timeout_ms = opts.timeout_ms;
     unsafe {
         let mut current_token = HANDLE::default();
         OpenProcessToken(
@@ -424,18 +426,7 @@ fn spawn_with_restricted_token(
         let out_file = std::fs::File::from_raw_handle(out_read.0);
         let err_file = std::fs::File::from_raw_handle(err_read.0);
 
-        let out_t = std::thread::spawn(move || {
-            let mut f = out_file;
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            buf
-        });
-        let err_t = std::thread::spawn(move || {
-            let mut f = err_file;
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            buf
-        });
+        let capture = crate::sandbox::JobCapture::start(out_file, err_file, opts.max_output_bytes);
 
         let wait_ms = timeout_ms.min(u32::MAX as u64) as u32;
         let wait_res = WaitForSingleObject(pi.hProcess, wait_ms);
@@ -456,16 +447,8 @@ fn spawn_with_restricted_token(
         let _ = CloseHandle(pi.hProcess);
         drop(job);
 
-        let stdout = decode_windows_bytes(&out_t.join().unwrap_or_default());
-        let mut stderr = decode_windows_bytes(&err_t.join().unwrap_or_default());
-        if timed_out {
-            stderr.push_str(&format!(
-                "\n[WinBelt Seatbelt] Process tree terminated after {}ms timeout.\n",
-                timeout_ms
-            ));
-        }
-
-        Ok((exit_code, stdout, stderr, timed_out))
+        let (stdout, stderr, truncated) = capture.finish(timed_out.then_some(timeout_ms));
+        Ok((exit_code, stdout, stderr, timed_out, truncated))
     }
 }
 
@@ -642,6 +625,48 @@ pub(crate) fn diff_workspace(
     }
 }
 
+/// Keep both readers alive until EOF, including when the shared limit is zero.
+pub(crate) struct JobCapture {
+    out: std::thread::JoinHandle<std::io::Result<winbelt_core::capture::Capture>>,
+    err: std::thread::JoinHandle<std::io::Result<winbelt_core::capture::Capture>>,
+    limit: usize,
+}
+
+impl JobCapture {
+    pub(crate) fn start(out: std::fs::File, err: std::fs::File, limit: usize) -> Self {
+        let budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(limit));
+        let other = budget.clone();
+        Self {
+            out: std::thread::spawn(move || winbelt_core::capture::drain(out, &budget, None)),
+            err: std::thread::spawn(move || winbelt_core::capture::drain(err, &other, None)),
+            limit,
+        }
+    }
+
+    pub(crate) fn finish(self, timeout: Option<u64>) -> (String, String, bool) {
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        let mut remaining = self.limit;
+        let mut truncated = false;
+        for (handle, dst) in [(self.out, &mut stdout), (self.err, &mut stderr)] {
+            match handle.join() {
+                Ok(Ok(data)) => {
+                    truncated |= data.truncated;
+                    winbelt_core::capture::append(dst, &data.bytes, &mut remaining, &mut truncated);
+                }
+                _ => truncated = true,
+            }
+        }
+        if let Some(ms) = timeout {
+            winbelt_core::capture::append(
+                &mut stderr,
+                format!("\nwinbelt: command timed out after {ms} ms").as_bytes(),
+                &mut remaining,
+                &mut truncated,
+            );
+        }
+        (stdout, stderr, truncated)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

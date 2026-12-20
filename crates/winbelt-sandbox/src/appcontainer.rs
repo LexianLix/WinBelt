@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, c_void};
-use std::io::Read;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use winbelt_core::encoding::{decode_windows_bytes, normalize_newlines};
+use winbelt_core::encoding::normalize_newlines;
 use winbelt_core::job::{JobLimits, ProcessJob};
 use winbelt_core::path::strip_verbatim_prefix;
 use winbelt_core::{Result, WinBeltError};
@@ -165,14 +164,14 @@ pub fn run_appcontainer_exec(
         cpu_max_percent: opts.cpu_max_percent,
     };
 
-    let (exit_code, stdout, stderr, timed_out) = spawn_in_appcontainer(
+    let (exit_code, stdout, stderr, timed_out, output_truncated) = spawn_in_appcontainer(
         app_sid.sid,
         !opts.no_net,
         &cmdline,
         &workspace,
         &env_map,
         &job_limits,
-        opts.timeout_ms,
+        opts,
     )?;
 
     // Revoke temporary NTFS ACEs cleanly before removing temp_dir
@@ -192,6 +191,7 @@ pub fn run_appcontainer_exec(
         stdout: normalize_newlines(&stdout),
         stderr: normalize_newlines(&stderr),
         timed_out,
+        output_truncated,
         duration_ms: started.elapsed().as_millis() as u64,
         workspace: workspace.display().to_string(),
         isolation_mode: mode.to_owned(),
@@ -418,8 +418,9 @@ fn spawn_in_appcontainer(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     limits: &JobLimits,
-    timeout_ms: u64,
-) -> Result<(i32, String, String, bool)> {
+    opts: &SandboxOptions,
+) -> Result<(i32, String, String, bool, bool)> {
+    let timeout_ms = opts.timeout_ms;
     unsafe {
         // Optional network capabilities (0 capabilities = Windows kernel blocks all sockets!)
         let mut owned_cap_sids = Vec::new();
@@ -566,18 +567,7 @@ fn spawn_in_appcontainer(
         let out_file = std::fs::File::from_raw_handle(out_read.0);
         let err_file = std::fs::File::from_raw_handle(err_read.0);
 
-        let out_t = std::thread::spawn(move || {
-            let mut f = out_file;
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            buf
-        });
-        let err_t = std::thread::spawn(move || {
-            let mut f = err_file;
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            buf
-        });
+        let capture = crate::sandbox::JobCapture::start(out_file, err_file, opts.max_output_bytes);
 
         let wait_ms = timeout_ms.min(u32::MAX as u64) as u32;
         let wait_res = WaitForSingleObject(pi.hProcess, wait_ms);
@@ -599,16 +589,8 @@ fn spawn_in_appcontainer(
         drop(job);
         drop(owned_cap_sids);
 
-        let stdout = decode_windows_bytes(&out_t.join().unwrap_or_default());
-        let mut stderr = decode_windows_bytes(&err_t.join().unwrap_or_default());
-        if timed_out {
-            stderr.push_str(&format!(
-                "\n[WinBelt Kernel Seatbelt] AppContainer tree terminated after {}ms timeout.\n",
-                timeout_ms
-            ));
-        }
-
-        Ok((exit_code, stdout, stderr, timed_out))
+        let (stdout, stderr, truncated) = capture.finish(timed_out.then_some(timeout_ms));
+        Ok((exit_code, stdout, stderr, timed_out, truncated))
     }
 }
 

@@ -166,6 +166,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 cwd,
                 env,
                 timeout_ms,
+                max_output_bytes: output_limit(args)?,
                 job_limits: JobLimits {
                     memory_limit_bytes: max_mem_mb.map(|mb| (mb as usize) * 1024 * 1024),
                     ..Default::default()
@@ -181,6 +182,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let opts = SandboxOptions {
+                max_output_bytes: output_limit(args)?,
                 workspace,
                 timeout_ms: args
                     .get("timeout_ms")
@@ -477,6 +479,7 @@ fn tool_definitions() -> Value {
                     "command": { "type": "string", "description": "POSIX command or pipeline (supports &&, ||, ;, |, >, 2>&1, /dev/null, env vars)." },
                     "cwd": { "type": "string", "description": "Optional working directory." },
                     "timeout_ms": { "type": "integer", "description": "Hard timeout in milliseconds (default 120000). Kills entire process tree on timeout." },
+                    "max_output_bytes": { "type": "integer", "minimum": 0, "default": 8388608, "description": "Combined terminal stdout and stderr limit. Check output_truncated." },
                     "max_memory_mb": { "type": "integer", "description": "Optional Job Object hard memory ceiling in MB." },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional extra environment variables." }
                 },
@@ -492,6 +495,7 @@ fn tool_definitions() -> Value {
                     "command": { "type": "string", "description": "Command to execute inside the sandbox." },
                     "workspace": { "type": "string", "description": "Allowed workspace root directory (defaults to current directory)." },
                     "timeout_ms": { "type": "integer", "description": "Hard timeout in ms (default 60000)." },
+                    "max_output_bytes": { "type": "integer", "minimum": 0, "default": 8388608, "description": "Combined terminal stdout and stderr limit. Check output_truncated." },
                     "max_memory_mb": { "type": "integer", "description": "Hard memory ceiling in MB (default 1024)." },
                     "max_processes": { "type": "integer", "description": "Max concurrent child processes (default 32)." },
                     "max_cpu_percent": { "type": "integer", "description": "Optional CPU hard cap 1..100." },
@@ -694,4 +698,14 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
+}
+
+fn output_limit(args: &serde_json::Value) -> Result<usize, String> {
+    match args.get("max_output_bytes") {
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| "Invalid max_output_bytes".into()),
+        None => Ok(winbelt_shell::DEFAULT_OUTPUT_BYTES),
+    }
 }

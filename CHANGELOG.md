@@ -2,6 +2,15 @@
 
 All notable changes to **WinBelt** are documented in this file.
 
+## [0.4.0] - 2026-12-20
+
+- Run pipeline stages concurrently over Windows anonymous pipes with kernel backpressure. Plain exec forwards output as it arrives. JSON and MCP return a single result.
+- Limit combined stdout and stderr to 8 MiB by default across the script. Configure with --max-output-bytes or max_output_bytes. Check output_truncated before using captured output.
+- Stream common filters, cancel producers when head has enough data and preserve binary bytes in plain cat, external pipes and file redirects.
+- Pipeline stages now use independent working directories and environments. Single commands still persist cd and export. Pipelines accept up to 128 stages.
+- Builtins that need their entire stdin reject more than 8 MiB. Streaming grep limits each line to 8 MiB.
+- Add nine regression tests and a Windows benchmark for first-line latency, throughput, peak working set and bounded capture.
+
 ## [0.3.2] - 2026-12-20
 
 - Share one execution deadline across command chains, pipelines and xargs. External commands time out with exit code 124.

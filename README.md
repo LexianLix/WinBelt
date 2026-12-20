@@ -22,7 +22,7 @@ English | [简体中文](README.zh-CN.md)
 
 ## Why WinBelt?
 
-AI coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Windsurf) feel effortless on macOS and Linux — and brittle on Windows. **WinBelt** gives Windows AI agents a single **2.71 MB** zero-dependency Rust runtime built around **three core pillars**:
+AI coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Windsurf) feel effortless on macOS and Linux — and brittle on Windows. **WinBelt** gives Windows AI agents a single **~2.74 MiB** zero-dependency Rust runtime built around **three core pillars**:
 
 | Pillar | What it solves on Windows | Key commands |
 |---|---|---|
@@ -35,6 +35,20 @@ AI coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Windsurf)
 ---
 
 ## Benchmarks
+
+### v0.4.0 streaming benchmark
+
+Local Windows release builds, one warmup and five timed runs per case. Throughput includes Python producer startup and byte counting via `wc -c`. Memory is the maximum peak working set of WinBelt alone, excluding Python. The producer pauses for 500 ms after the first line in the latency case.
+
+| Metric | v0.3.2 | v0.4.0 |
+|---|---:|---:|
+| Median throughput, 64 MiB | 327.7 MiB/s | 716.7 MiB/s |
+| Peak working set, 64 MiB | 266.25 MiB | 10.17 MiB |
+| Median first-line latency | 570.8 ms | 60.1 ms |
+
+Run `cargo build --release --bin winbelt` then `python scripts/bench-stream.py --baseline PATH_TO_OLD_EXE`. Omit `--baseline PATH_TO_OLD_EXE` to measure the current build alone.
+
+### Historical v0.3.1 measurements
 
 Measured on Windows 11 x64 using [scripts/bench.ps1](scripts/bench.ps1) (**15 runs + 2 warmups**, output equivalence & exit code verified before timing, `winbelt.exe` v0.3.1 = **2.71 MB**):
 
@@ -59,11 +73,11 @@ cargo install winbelt
 
 ### Option B: Manual Release Download + SHA256 Verification (recommended for air-gapped / security-first setups)
 
-1. Download `winbelt-v0.3.2-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest).
+1. Download `winbelt-v0.4.0-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest).
 2. Verify the archive hash before extracting:
 
 ```powershell
-Get-FileHash .\winbelt-v0.3.2-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-FileHash .\winbelt-v0.4.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 # Compare against the exact ZIP entry in SHA256SUMS.txt from the same release.
 Get-Content .\SHA256SUMS.txt
 ```
@@ -100,7 +114,18 @@ winbelt exec 'echo "{\"agent\":\"winbelt\",\"tools\":18}" | jq -r ".agent"'
 
 Built-in pure-Rust commands: `grep`, `find`, `jq`, `diff`, `base64`, `xargs`, `rm -rf` (with automatic `RmGetList` lock diagnosis on `os error 32`), `head`, `tail`, `cat`, `wc`, `sed`, `sort`, `uniq`, `cut`, `tr`, `tee`, `stat`, `date`, `mktemp`, `which`, `lsof`, `kill`, `pbcopy`, `pbpaste`, `open`. Every spawned command tree runs inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`) with forced UTF-8 decoding (lossless GB18030/CP1252 fallback).
 
-External programs exchange buffered bytes through pipes and file redirects. Text builtins, terminal output and JSON use decoded text. Chains, pipelines and `xargs` share one timeout budget. Builtins check the deadline at stage boundaries.
+### Streaming and output limits
+
+Plain `exec` forwards output as it arrives. Windows anonymous pipes run stages concurrently and block upstream writers when readers fall behind. Streaming paths include external programs, plain `cat`, single-input `head`, `wc -l`, `wc -c`, `seq`, stdin `grep` and ASCII `tr`. Up to 128 stages share a deadline and use separate working directories and environments.
+
+```powershell
+winbelt exec 'seq 1000000 | grep 123 | head -n 3'
+winbelt exec --json --max-output-bytes 1024 'seq 10000'
+```
+
+`exec` and `box` share an 8 MiB default budget across stdout and stderr for the entire script. Zero discards output. MCP accepts `max_output_bytes`. After the limit, readers keep draining without changing the command exit code. JSON and MCP report `output_truncated: true`. Plain CLI warns on stderr. Intermediate pipes and file redirects bypass the capture budget. Use `winbelt exec 'seq 1000000 > result.txt'` to keep all bytes.
+
+The output budget does not bound total process memory. Whole-input tools such as `sort`, `jq` and `xargs` reject stdin above 8 MiB. Streaming `grep` limits individual lines to 8 MiB. File-based and other buffered builtins can allocate additional working memory.
 
 ### 2. Isolate — Kernel AppContainer Sandbox & Safe Rollback Snapshots
 
@@ -195,7 +220,7 @@ Every CLI subcommand also supports `--json` for structured consumption.
 ## Architecture & Roadmap
 
 ```text
-winbelt.exe (2.71 MB — CLI + 18-Tool MCP Server + Claude Hook Engine)
+winbelt.exe (~2.74 MiB — CLI + 18-Tool MCP Server + Claude Hook Engine)
 ├── winbelt-core     Win32 Job Objects, Restart Manager (RmGetList), IP Helper ports, UTF-8 & POSIX paths
 ├── winbelt-shell    Native POSIX parser (&&, ||, |, redirects, globs) + pure-Rust Unix/macOS builtins
 ├── winbelt-sandbox  Kernel AppContainer (cached ACL), safe snapshots/rollback, ConPTY + Named Pipe, hooks, mcp-wrap, doctor
@@ -203,9 +228,9 @@ winbelt.exe (2.71 MB — CLI + 18-Tool MCP Server + Claude Hook Engine)
 └── winbelt-cli      Unified CLI (--json everywhere), 18-tool MCP stdio server, multi-client setup
 ```
 
+- **`v0.4.0`**: True OS-level streaming shell pipelines, backpressure, and configurable output size ceilings.
 - **`v0.3.2`** — Shared deadline, byte-preserving external pipelines and redirects, JSON errors, mandatory installer checksums and session-owned TCP readiness.
 - **`v0.3.1`**: Workspace-scoped rollback, partial-snapshot non-deletion safety invariant, `--dry-run`, 36/36 tests, 15-run P95 + 30-command agent workload benchmarks.
-- **`v0.4.0`**: True OS-level streaming shell pipelines, backpressure, and configurable output size ceilings.
 - **`v0.5.0`**: Deeper sandbox boundary verification matrix & explicit security model documentation.
 - **`v1.0.0`**: Frozen CLI/MCP JSON schemas and stability guarantees.
 

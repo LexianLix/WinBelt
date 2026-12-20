@@ -3,6 +3,8 @@ pub mod builtins_extra;
 pub mod executor;
 pub mod parser;
 
+pub const DEFAULT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,6 +15,10 @@ use winbelt_core::lock::FileLockHolder;
 pub struct ExecOptions {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// Combined byte budget for the script's terminal stdout and stderr.
+    pub max_output_bytes: usize,
+    /// Forward terminal output as it arrives instead of returning captured strings.
+    pub live_output: bool,
     pub timeout_ms: Option<u64>,
     pub job_limits: JobLimits,
     /// Optional workspace boundary for builtins (`rm`, `mv`, `cp`, redirects).
@@ -29,6 +35,8 @@ impl Default for ExecOptions {
         Self {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             env: BTreeMap::new(),
+            max_output_bytes: DEFAULT_OUTPUT_BYTES,
+            live_output: false,
             timeout_ms: Some(120_000),
             job_limits: JobLimits::default(),
             write_root: None,
@@ -43,6 +51,8 @@ pub struct ExecResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    #[serde(default)]
+    pub output_truncated: bool,
     pub timed_out: bool,
     pub duration_ms: u64,
     pub cwd: String,

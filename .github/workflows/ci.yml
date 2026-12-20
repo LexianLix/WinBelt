@@ -43,6 +43,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Release Binary
         run: cargo build --release --bin winbelt
+      - name: Check streaming output and report release performance
+        run: python scripts/bench-stream.py --runs 3
       - name: Package ZIP & SHA256
         shell: pwsh
         run: |
