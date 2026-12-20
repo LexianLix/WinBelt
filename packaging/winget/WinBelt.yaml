@@ -24,6 +24,6 @@ Installers:
       - RelativeFilePath: winbelt.exe
         PortableCommandAlias: winbelt
     InstallerUrl: https://github.com/LexianLix/WinBelt/releases/download/v0.3.0/winbelt-v0.3.0-x86_64-pc-windows-msvc.zip
-    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+    InstallerSha256: E8F7D022F454E1B8778E7BF8D6EC8BFEE0A95A8579790D19FC48BEE5E57FF547
 ManifestType: singleton
 ManifestVersion: 1.6.0
