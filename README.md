@@ -88,11 +88,16 @@ winbelt box --kernel --no-net --keep-acl --workspace . "python script.py"
 
 # Capture a lightweight rollback snapshot before risky agent edits, then undo in one command
 winbelt box --snapshot --workspace . "python refactor.py"
+winbelt rollback --dry-run
 winbelt rollback
 
 # Revoke cached workspace AppContainer ACE anytime
 winbelt box --revoke-acl --workspace .
 ```
+
+Rollback defaults to the latest snapshot of the current directory. Use `--workspace PATH` or a snapshot ID to select another target. Preview counts with `--dry-run` before applying. A complete snapshot can remove new files, including your own edits since capture.
+
+Snapshots cover up to 5,000 files of at most 5 MiB each, to depth 8, excluding directories such as `.git`, `target` and `node_modules`. Partial and pre-0.3.1 snapshots restore backed-up files only and never delete new files.
 
 ### 3. Bidirectional ConPTY Background Dev Server Manager
 ```powershell

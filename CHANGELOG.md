@@ -2,6 +2,18 @@
 
 All notable changes to **WinBelt** are documented in this file.
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+
+- Limit implicit rollback to the current directory. An explicit workspace must match the requested snapshot ID.
+- Preserve untracked files when a snapshot is partial or predates completeness tracking. Check all backup files before restoring, and propagate restore and removal errors.
+- Avoid overwriting snapshot directories created within the same second.
+
+### Added
+
+- Preview counts with `winbelt rollback --dry-run`. JSON reports include `dry_run` and `deletion_enabled`.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

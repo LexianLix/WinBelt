@@ -437,3 +437,49 @@ fn e2e_conpty_bidirectional_send_and_hook_guard_and_rollback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn rollback_cli_stays_in_current_workspace_and_previews_changes() {
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("winbelt-e2e-rollback-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for (id, timestamp) in [("first", 1), ("second", 2)] {
+        let ws = root.join(id);
+        fs::create_dir(&ws).unwrap();
+        fs::write(ws.join("extra"), "keep until rollback").unwrap();
+        let backup = root.join("winbelt/snapshots").join(id);
+        fs::create_dir_all(backup.join("files")).unwrap();
+        fs::write(backup.join("files/original"), "old").unwrap();
+        let manifest = serde_json::json!({
+            "id": id, "workspace": winbelt_core::path::strip_verbatim_prefix(&fs::canonicalize(&ws).unwrap()),
+            "created_epoch": timestamp, "file_count": 1, "total_bytes": 3,
+            "complete": true, "files": ["original"]
+        });
+        fs::write(backup.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(root.join("first"))
+            .env("LOCALAPPDATA", &root)
+            .arg("rollback")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["--dry-run", "--json"]);
+    assert!(preview.status.success(), "{:?}", preview);
+    let json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(json["snapshot_id"], "first");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["removed_new_files"], 1);
+    assert!(root.join("first/extra").exists());
+    assert!(!root.join("first/original").exists());
+    assert!(run(&[]).status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("first/original")).unwrap(),
+        "old"
+    );
+    assert!(!root.join("first/extra").exists());
+    assert!(root.join("second/extra").exists());
+    assert!(!root.join("second/original").exists());
+    fs::remove_dir_all(root).unwrap();
+}

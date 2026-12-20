@@ -23,7 +23,7 @@ use winbelt_sandbox::pty_bg::{
     BgStartOptions, bg_list, bg_logs, bg_send, bg_start, bg_stop, run_bg_host,
 };
 use winbelt_sandbox::sandbox::{SandboxOptions, run_sandboxed_exec, run_sandboxed_shell};
-use winbelt_sandbox::snapshot::{list_snapshots, rollback_snapshot};
+use winbelt_sandbox::snapshot::{list_snapshots, rollback_with_options};
 use winbelt_shell::{ExecOptions, run_command_str};
 
 #[derive(Parser)]
@@ -114,11 +114,14 @@ enum Commands {
 
     /// Rollback a workspace to a snapshot captured by `winbelt box --snapshot`
     Rollback {
-        /// Optional snapshot ID (defaults to latest snapshot for --workspace or globally)
+        /// Optional snapshot ID (defaults to latest snapshot for --workspace or the current directory)
         snapshot_id: Option<String>,
         /// Filter latest snapshot by workspace path
         #[arg(long, short = 'w')]
         workspace: Option<PathBuf>,
+        /// Preview restore and deletion counts without modifying files
+        #[arg(long, conflicts_with = "list")]
+        dry_run: bool,
         /// List available rollback snapshots instead of restoring
         #[arg(long)]
         list: bool,
@@ -542,6 +545,7 @@ fn run(cli: Cli) -> Result<i32> {
             snapshot_id,
             workspace,
             list,
+            dry_run,
         } => {
             if list {
                 let snaps = list_snapshots()?;
@@ -556,13 +560,23 @@ fn run(cli: Cli) -> Result<i32> {
                     }
                 }
             } else {
-                let rep = rollback_snapshot(snapshot_id.as_deref(), workspace.as_deref())?;
+                let rep =
+                    rollback_with_options(snapshot_id.as_deref(), workspace.as_deref(), dry_run)?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                 } else {
+                    if !rep.deletion_enabled {
+                        eprintln!(
+                            "Partial or legacy snapshot: only backed-up files can be restored. Deletion disabled."
+                        );
+                    }
                     println!(
-                        "Rolled back '{}' -> restored {} file(s), removed {} new file(s) in {}",
-                        rep.snapshot_id, rep.restored_files, rep.removed_new_files, rep.workspace
+                        "{} '{}' -> restore {} file(s), remove {} new file(s) in {}",
+                        if dry_run { "Preview" } else { "Completed" },
+                        rep.snapshot_id,
+                        rep.restored_files,
+                        rep.removed_new_files,
+                        rep.workspace
                     );
                 }
             }

@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "winbelt"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "winbelt-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "encoding_rs",
  "serde",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "winbelt-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "png",
  "serde",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "winbelt-sandbox"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "regex",
  "serde",
@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "winbelt-shell"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64",
  "globset",
