@@ -59,13 +59,12 @@ cargo install winbelt
 
 ### 方式二：手动下载 Release 并校验 SHA256（适合安全敏感 / 离线环境）
 
-1. 从 [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest) 下载 `winbelt-v0.3.1-x86_64-pc-windows-msvc.zip` 与 `SHA256SUMS.txt`。
+1. 从 [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest) 下载 `winbelt-v0.3.2-x86_64-pc-windows-msvc.zip` 与 `SHA256SUMS.txt`。
 2. 解压前先核对哈希值：
 
 ```powershell
-Get-FileHash .\winbelt-v0.3.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-# v0.3.1 官方 SHA256：
-# 784c39877d06d54edb36238d5aeb0b8287baf8bf206f72a983b8c2fceb50715b
+Get-FileHash .\winbelt-v0.3.2-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+# 对照同一版本 SHA256SUMS.txt 中对应 ZIP 的哈希值。
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -100,6 +99,8 @@ winbelt exec 'echo "{\"agent\":\"winbelt\",\"tools\":18}" | jq -r ".agent"'
 ```
 
 内置纯 Rust 命令：`grep`、`find`、`jq`、`diff`、`base64`、`xargs`、`rm -rf`（遇 `os error 32` 自动触发 `RmGetList` 诊断）、`head`、`tail`、`cat`、`wc`、`sed`、`sort`、`uniq`、`cut`、`tr`、`tee`、`stat`、`date`、`mktemp`、`which`、`lsof`、`kill`、`pbcopy`、`pbpaste`、`open`。所有外部命令均运行在 Win32 Job Object（`KILL_ON_JOB_CLOSE`）下并强制 UTF-8 解码（无损回退 GB18030 / CP1252）。
+
+外部程序之间的管道和文件重定向保留原始字节，仍会缓冲完整输出。文本内置命令、终端和 JSON 使用文本解码。命令链、管道和 `xargs` 共用超时预算。内置命令在阶段边界检查超时。
 
 ### 2. Isolate — 内核级 AppContainer 沙箱与安全快照回滚
 
@@ -202,7 +203,8 @@ winbelt.exe (2.71 MB — CLI + 18 工具统一 MCP Server + Claude Hook 引擎)
 └── winbelt-cli      统一 CLI（全局 --json）、18 工具 MCP stdio Server、多客户端自动接入
 ```
 
-- **`v0.3.1`**（当前版本）：工作区作用域回滚、不完整快照禁止自动删文件、回滚 `--dry-run`、36/36 测试全绿、15 次采样 P95 与 30 步 Agent 工作流实测。
+- **`v0.3.2`** — 共享命令超时预算，修复外部程序间管道及重定向的字节损坏，统一 CLI 错误 JSON，强制安装校验，并按进程树判断 TCP 就绪状态。
+- **`v0.3.1`**：工作区作用域回滚、不完整快照禁止自动删文件、回滚 `--dry-run`、36/36 测试全绿、15 次采样 P95 与 30 步 Agent 工作流实测。
 - **`v0.4.0`**：Shell 引擎升级为真正 OS 级流式管道、背压控制与可配置输出上限。
 - **`v0.5.0`**：完善沙箱权限矩阵与隔离边界安全文档。
 - **`v1.0.0`**：稳定 CLI / MCP JSON 契约与长期兼容性承诺。

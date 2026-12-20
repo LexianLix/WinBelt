@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 authors = ["LexianLix", "WinBelt Contributors"]
@@ -18,10 +18,10 @@ keywords = ["windows", "ai", "agent", "mcp", "sandbox"]
 categories = ["command-line-utilities", "development-tools", "os::windows-apis"]
 
 [workspace.dependencies]
-winbelt-core = { version = "0.3.1", path = "crates/winbelt-core" }
-winbelt-shell = { version = "0.3.1", path = "crates/winbelt-shell" }
-winbelt-sandbox = { version = "0.3.1", path = "crates/winbelt-sandbox" }
-winbelt-desktop = { version = "0.3.1", path = "crates/winbelt-desktop" }
+winbelt-core = { version = "0.3.2", path = "crates/winbelt-core" }
+winbelt-shell = { version = "0.3.2", path = "crates/winbelt-shell" }
+winbelt-sandbox = { version = "0.3.2", path = "crates/winbelt-sandbox" }
+winbelt-desktop = { version = "0.3.2", path = "crates/winbelt-desktop" }
 
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }

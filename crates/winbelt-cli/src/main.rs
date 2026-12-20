@@ -391,13 +391,41 @@ enum UiOp {
     },
 }
 
+fn print_error_json(exit_code: i32, error_code: &str, message: &str) {
+    println!(
+        "{}",
+        serde_json::json!({
+            "exit_code": exit_code, "error_code": error_code,
+            "stderr": message, "stdout": "", "timed_out": false
+        })
+    );
+}
+
 fn main() {
     init_utf8_console();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e)
+            if e.use_stderr()
+                && std::env::args_os()
+                    .skip(1)
+                    .take_while(|v| v != "--")
+                    .any(|v| v == "--json") =>
+        {
+            print_error_json(e.exit_code(), "INVALID_ARGUMENT", &e.to_string());
+            std::process::exit(e.exit_code());
+        }
+        Err(e) => e.exit(),
+    };
+    let json = cli.json;
     let exit_code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("winbelt error: {e}");
+            if json {
+                print_error_json(1, "RUNTIME_ERROR", &e.to_string());
+            } else {
+                eprintln!("winbelt error: {e}");
+            }
             1
         }
     };
@@ -646,6 +674,9 @@ fn run(cli: Cli) -> Result<i32> {
                         "Session '{}' started (child_pid={}, ready={}, alive={}, waited={}ms)",
                         res.id, res.child_pid, res.ready, res.alive, res.waited_ms
                     );
+                    if let Some(reason) = &res.readiness_error {
+                        eprintln!("{reason}");
+                    }
                     if !res.recent_logs.is_empty() {
                         println!("--- recent logs ---\n{}", res.recent_logs);
                     }

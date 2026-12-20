@@ -67,6 +67,8 @@ pub struct BgSessionStatus {
 pub struct BgStartResult {
     pub id: String,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_error: Option<String>,
     pub alive: bool,
     pub supervisor_pid: u32,
     pub child_pid: u32,
@@ -251,6 +253,14 @@ pub fn bg_start(opts: &BgStartOptions) -> Result<BgStartResult> {
         )));
     }
 
+    let wait_re = match &opts.wait_regex {
+        Some(pat) => Some(
+            Regex::new(pat)
+                .map_err(|e| WinBeltError::Message(format!("Invalid --wait-regex: {e}")))?,
+        ),
+        None => None,
+    };
+
     let _ = fs::remove_file(&mpath);
     let _ = fs::write(&lpath, "");
 
@@ -299,17 +309,11 @@ pub fn bg_start(opts: &BgStartOptions) -> Result<BgStartResult> {
         pid
     };
 
-    let wait_re = match &opts.wait_regex {
-        Some(pat) => Some(
-            Regex::new(pat)
-                .map_err(|e| WinBeltError::Message(format!("Invalid --wait-regex: {e}")))?,
-        ),
-        None => None,
-    };
-
     let started = Instant::now();
     let deadline = started + Duration::from_millis(opts.wait_timeout_ms.max(200));
-    let mut ready = opts.wait_port.is_none() && wait_re.is_none();
+    let mut ready = false;
+    let mut port_ok = opts.wait_port.is_none();
+    let mut regex_ok = wait_re.is_none();
 
     // Wait briefly for supervisor to write metadata & optionally for port/regex readiness
     let mut meta: Option<BgSessionMeta> = None;
@@ -319,14 +323,11 @@ pub fn bg_start(opts: &BgStartOptions) -> Result<BgStartResult> {
         }
 
         if let Some(ref m) = meta {
-            let alive = is_pid_alive(m.child_pid) || is_pid_alive(m.supervisor_pid);
-            let port_ok = match opts.wait_port {
-                Some(p) => list_ports(Some(p), true)
-                    .map(|entries| !entries.is_empty())
-                    .unwrap_or(false),
-                None => true,
-            };
-            let regex_ok = match &wait_re {
+            let alive = is_pid_alive(m.child_pid);
+            port_ok = opts
+                .wait_port
+                .is_none_or(|port| session_listens_on(m.child_pid, port));
+            regex_ok = match &wait_re {
                 Some(re) => {
                     let raw = fs::read(&lpath).unwrap_or_default();
                     let clean = strip_ansi(&decode_windows_bytes(&raw));
@@ -335,18 +336,21 @@ pub fn bg_start(opts: &BgStartOptions) -> Result<BgStartResult> {
                 None => true,
             };
 
-            if port_ok && regex_ok {
-                ready = true;
-                if opts.wait_port.is_some()
+            if alive
+                && port_ok
+                && regex_ok
+                && (opts.wait_port.is_some()
                     || wait_re.is_some()
-                    || started.elapsed() >= Duration::from_millis(180)
-                {
-                    break;
-                }
-            }
-            if !alive && m.status != "running" {
+                    || started.elapsed() >= Duration::from_millis(180))
+            {
+                ready = true;
                 break;
             }
+            if !alive && (m.status != "running" || !is_pid_alive(supervisor_pid)) {
+                break;
+            }
+        } else if !is_pid_alive(supervisor_pid) {
+            break;
         }
 
         if Instant::now() >= deadline {
@@ -364,7 +368,17 @@ pub fn bg_start(opts: &BgStartOptions) -> Result<BgStartResult> {
     let child_pid = meta.as_ref().map(|m| m.child_pid).unwrap_or(0);
     let alive = (child_pid != 0 && is_pid_alive(child_pid)) || is_pid_alive(supervisor_pid);
 
+    let readiness_error = (!ready).then(|| {
+        if meta.is_none() {
+            "No startup metadata from the ConPTY supervisor".to_owned()
+        } else if !is_pid_alive(child_pid) {
+            format!("Child {child_pid} exited before readiness")
+        } else {
+            format!("Readiness timeout: TCP port {:?} matched={port_ok}, log pattern matched={regex_ok}", opts.wait_port)
+        }
+    });
     Ok(BgStartResult {
+        readiness_error,
         id,
         ready,
         alive,
@@ -785,6 +799,33 @@ fn collect_tree_pids(pid: u32, map: &BTreeMap<u32, Vec<u32>>, out: &mut HashSet<
             collect_tree_pids(k, map, out);
         }
     }
+}
+
+fn session_listens_on(child: u32, port: u16) -> bool {
+    let Ok(entries) = list_ports(Some(port), true) else {
+        return false;
+    };
+    let mut owners = entries
+        .iter()
+        .filter(|e| e.protocol.starts_with("TCP") && e.state == "LISTEN")
+        .map(|e| e.pid)
+        .peekable();
+    if owners.peek().is_none() {
+        return false;
+    }
+    if owners.clone().any(|pid| pid == child) {
+        return true;
+    }
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for process in list_processes().unwrap_or_default() {
+        children
+            .entry(process.parent_pid)
+            .or_default()
+            .push(process.pid);
+    }
+    let mut tree = HashSet::new();
+    collect_tree_pids(child, &children, &mut tree);
+    owners.any(|pid| tree.contains(&pid))
 }
 
 fn is_pid_alive(pid: u32) -> bool {

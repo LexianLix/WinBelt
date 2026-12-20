@@ -39,21 +39,18 @@ try {
     Write-Host "[2/4] Downloading $($zipAsset.name) ($tag)..." -ForegroundColor Gray
     Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing
 
-    # Verify SHA256 if SHA256SUMS.txt is published
-    $sumAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-    if ($sumAsset) {
-        $sumPath = Join-Path $tmpDir "SHA256SUMS.txt"
-        Invoke-WebRequest -Uri $sumAsset.browser_download_url -OutFile $sumPath -UseBasicParsing
-        $expectedLine = Get-Content $sumPath | Where-Object { $_ -match [regex]::Escape($zipAsset.name) } | Select-Object -First 1
-        if ($expectedLine) {
-            $expectedHash = ($expectedLine -split '\s+')[0].Trim().ToLower()
-            $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-            if ($expectedHash -ne $actualHash) {
-                throw "SHA256 mismatch! Expected $expectedHash, got $actualHash"
-            }
-            Write-Host "      SHA256 verified ($actualHash)" -ForegroundColor DarkGreen
-        }
-    }
+    $sumAsset = @($release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" })
+    if ($sumAsset.Count -ne 1) { throw "Expected one SHA256SUMS.txt asset for $tag." }
+    $sumPath = Join-Path $tmpDir "SHA256SUMS.txt"
+    Invoke-WebRequest -Uri $sumAsset[0].browser_download_url -OutFile $sumPath -UseBasicParsing
+    $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($zipAsset.name) + '$'
+    $hashes = @(foreach ($line in Get-Content -LiteralPath $sumPath) {
+        if ($line -cmatch $pattern) { $Matches[1] }
+    })
+    if ($hashes.Count -ne 1) { throw "Expected one SHA256 entry for $($zipAsset.name)." }
+    $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+    if ($hashes[0] -ne $actualHash) { throw "SHA256 mismatch for $($zipAsset.name)." }
+    Write-Host "      SHA256 verified ($actualHash)" -ForegroundColor DarkGreen
 
     Write-Host "[3/4] Installing winbelt.exe -> $InstallDir" -ForegroundColor Gray
     $extractDir = Join-Path $tmpDir "extracted"

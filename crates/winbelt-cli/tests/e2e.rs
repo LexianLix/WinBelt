@@ -259,11 +259,11 @@ fn e2e_conpty_bg_lifecycle_and_port_readiness() {
             "10000",
             "--",
             "python",
-            "-m",
-            "http.server",
+            // Bind a real listener without HTTPServer's host-name/DNS lookup.
+            "-u",
+            "-c",
+            "import socket,sys,time; s=socket.socket(); s.bind(('127.0.0.1',int(sys.argv[1]))); s.listen(); print('listening'); time.sleep(60)",
             &port.to_string(),
-            "--bind",
-            "127.0.0.1",
         ])
         .output()
         .expect("run winbelt bg start");
@@ -482,4 +482,133 @@ fn rollback_cli_stays_in_current_workspace_and_previews_changes() {
     assert!(root.join("second/extra").exists());
     assert!(!root.join("second/original").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_deadline_covers_pipelines_and_xargs() {
+    for command in [
+        r#"python -c "import time; time.sleep(.65)" | python -c "import time; time.sleep(.65)""#,
+        r#"echo a b | xargs -n 1 python -c "import time; time.sleep(.65)""#,
+    ] {
+        let out = Command::new(bin())
+            .args(["exec", "--json", "--timeout", "1000", command])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(124), "{v}");
+        assert_eq!(v["timed_out"], true);
+        assert_eq!(v["exit_code"], 124);
+    }
+}
+
+#[test]
+fn invalid_input_and_runtime_errors_use_json() {
+    for (args, code) in [
+        (
+            vec!["exec", "--json", "--timeout", "oops", "echo ok"],
+            "INVALID_ARGUMENT",
+        ),
+        (vec!["exec", "--json", "echo 'unclosed"], "RUNTIME_ERROR"),
+        (
+            vec!["rollback", "--json", "nonexistent-fixture-snapshot"],
+            "RUNTIME_ERROR",
+        ),
+    ] {
+        let out = Command::new(bin()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["error_code"], code);
+        assert_eq!(v["exit_code"], out.status.code().unwrap());
+        assert!(!v["stderr"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn redirects_fail_before_command_and_respect_shell_fallback() {
+    let dir = std::env::temp_dir().join(format!("wb-redirect-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for redirect in ["< missing", "> absent/out"] {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .args([
+                "exec",
+                "--json",
+                &format!("touch ran {redirect} || echo fallback"),
+            ])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{v}");
+        assert_eq!(v["stdout"], "fallback\n");
+        assert!(v["stderr"].as_str().unwrap().contains("redirect"));
+        assert!(!dir.join("ran").exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn external_pipeline_preserves_binary_and_redirect_order() {
+    let dir = std::env::temp_dir().join(format!("wb-binary-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let bytes: Vec<u8> = (0..=255).collect();
+    std::fs::write(dir.join("input.bin"), &bytes).unwrap();
+    let copy = r#"python -c "import sys;sys.stdout.buffer.write(sys.stdin.buffer.read())""#;
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "exec",
+            "--json",
+            &format!("{copy} < input.bin | {copy} > output.bin"),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read(dir.join("output.bin")).unwrap(), bytes);
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["exec", "--json", "no_such_winbelt_command > log 2>&1"])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stdout"], "");
+    assert_eq!(v["stderr"], "");
+    assert!(
+        std::fs::read_to_string(dir.join("log"))
+            .unwrap()
+            .contains("command not found")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unrelated_listener_does_not_signal_bg_ready() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let name = format!("wb-not-ready-{}", std::process::id());
+    let out = Command::new(bin())
+        .args([
+            "bg",
+            "start",
+            "--json",
+            "--name",
+            &name,
+            "--wait-port",
+            &port,
+            "--wait-timeout",
+            "1200",
+            "--",
+            "python",
+            "-c",
+            "import time;time.sleep(10)",
+        ])
+        .output()
+        .unwrap();
+    let _ = Command::new(bin()).args(["bg", "stop", &name]).output();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success(), "{v}");
+    assert_eq!(v["ready"], false);
+    assert!(
+        v["readiness_error"].as_str().unwrap().contains("TCP port"),
+        "{v}"
+    );
 }

@@ -59,13 +59,12 @@ cargo install winbelt
 
 ### Option B: Manual Release Download + SHA256 Verification (recommended for air-gapped / security-first setups)
 
-1. Download `winbelt-v0.3.1-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest).
+1. Download `winbelt-v0.3.2-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest).
 2. Verify the archive hash before extracting:
 
 ```powershell
-Get-FileHash .\winbelt-v0.3.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-# Expected v0.3.1 SHA256:
-# 784c39877d06d54edb36238d5aeb0b8287baf8bf206f72a983b8c2fceb50715b
+Get-FileHash .\winbelt-v0.3.2-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+# Compare against the exact ZIP entry in SHA256SUMS.txt from the same release.
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -100,6 +99,8 @@ winbelt exec 'echo "{\"agent\":\"winbelt\",\"tools\":18}" | jq -r ".agent"'
 ```
 
 Built-in pure-Rust commands: `grep`, `find`, `jq`, `diff`, `base64`, `xargs`, `rm -rf` (with automatic `RmGetList` lock diagnosis on `os error 32`), `head`, `tail`, `cat`, `wc`, `sed`, `sort`, `uniq`, `cut`, `tr`, `tee`, `stat`, `date`, `mktemp`, `which`, `lsof`, `kill`, `pbcopy`, `pbpaste`, `open`. Every spawned command tree runs inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`) with forced UTF-8 decoding (lossless GB18030/CP1252 fallback).
+
+External programs exchange buffered bytes through pipes and file redirects. Text builtins, terminal output and JSON use decoded text. Chains, pipelines and `xargs` share one timeout budget. Builtins check the deadline at stage boundaries.
 
 ### 2. Isolate — Kernel AppContainer Sandbox & Safe Rollback Snapshots
 
@@ -202,7 +203,8 @@ winbelt.exe (2.71 MB — CLI + 18-Tool MCP Server + Claude Hook Engine)
 └── winbelt-cli      Unified CLI (--json everywhere), 18-tool MCP stdio server, multi-client setup
 ```
 
-- **`v0.3.1`** (current): Workspace-scoped rollback, partial-snapshot non-deletion safety invariant, `--dry-run`, 36/36 tests, 15-run P95 + 30-command agent workload benchmarks.
+- **`v0.3.2`** — Shared deadline, byte-preserving external pipelines and redirects, JSON errors, mandatory installer checksums and session-owned TCP readiness.
+- **`v0.3.1`**: Workspace-scoped rollback, partial-snapshot non-deletion safety invariant, `--dry-run`, 36/36 tests, 15-run P95 + 30-command agent workload benchmarks.
 - **`v0.4.0`**: True OS-level streaming shell pipelines, backpressure, and configurable output size ceilings.
 - **`v0.5.0`**: Deeper sandbox boundary verification matrix & explicit security model documentation.
 - **`v1.0.0`**: Frozen CLI/MCP JSON schemas and stability guarantees.

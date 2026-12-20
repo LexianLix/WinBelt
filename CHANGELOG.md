@@ -2,6 +2,14 @@
 
 All notable changes to **WinBelt** are documented in this file.
 
+## [0.3.2] - 2026-12-20
+
+- Share one execution deadline across command chains, pipelines and xargs. External commands time out with exit code 124.
+- Open redirects before execution, preserve descriptor order and let failed opens participate in shell fallback. External-to-external pipes and redirects retain raw bytes.
+- Emit JSON for CLI argument and runtime errors in JSON mode.
+- Require one matching SHA256 checksum before extracting a release.
+- Match TCP readiness to the session process tree, validate wait patterns before launch and explain startup failures.
+
 ## [0.3.1] - 2026-12-20
 
 ### Fixed

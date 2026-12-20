@@ -24,6 +24,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify installer checksum handling offline
+        shell: pwsh
+        run: ./scripts/test-installer.ps1
       - name: Unit & Integration Tests
         run: cargo test --workspace -- --nocapture
 
