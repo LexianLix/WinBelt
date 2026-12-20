@@ -14,7 +14,7 @@ use winbelt_shell::{ExecOptions, run_command_str};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::{
-    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, LUA_TOKEN, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
+    CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS,
     TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
 };
 use windows::Win32::System::Pipes::CreatePipe;
@@ -235,6 +235,7 @@ pub fn run_sandboxed_exec(
     };
 
     let (exit_code, stdout, stderr, timed_out, mode) = if opts.restricted_token {
+        const STATUS_DLL_INIT_FAILED: i32 = -1073741502; // 0xC0000142 on non-interactive Window Stations
         match spawn_with_restricted_token(
             &cmdline,
             &workspace,
@@ -242,15 +243,20 @@ pub fn run_sandboxed_exec(
             &job_limits,
             opts.timeout_ms,
         ) {
-            Ok(out) => (
-                out.0,
-                out.1,
-                out.2,
-                out.3,
-                "restricted-token+job-object".to_owned(),
-            ),
-            Err(_) => {
-                // Graceful fallback if restricted token creation is blocked by an outer sandbox/policy
+            Ok(out)
+                if !(out.0 == STATUS_DLL_INIT_FAILED && out.1.is_empty() && out.2.is_empty()) =>
+            {
+                (
+                    out.0,
+                    out.1,
+                    out.2,
+                    out.3,
+                    "restricted-token+job-object".to_owned(),
+                )
+            }
+            _ => {
+                // Graceful fallback if restricted token creation or Window Station DLL init
+                // is blocked by a non-interactive service/CI desktop DACL
                 let mut cmd_str = quote_posix_word(program);
                 for a in args {
                     cmd_str.push(' ');
@@ -310,7 +316,7 @@ fn spawn_with_restricted_token(
         let mut restricted_token = HANDLE::default();
         let res = CreateRestrictedToken(
             current_token,
-            DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+            DISABLE_MAX_PRIVILEGE,
             None,
             None,
             None,
