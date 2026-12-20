@@ -20,8 +20,8 @@
 # PowerShell 一键安装（自动下载 Release、校验 SHA256、写入用户 PATH）
 irm https://raw.githubusercontent.com/LexianLix/WinBelt/main/install.ps1 | iex
 
-# 源码编译安装
-cargo install --path crates/winbelt-cli
+# Cargo 直接从 crates.io 安装
+cargo install winbelt
 ```
 
 安装后 5 秒完成本机 AI 开发环境配置：

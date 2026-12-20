@@ -5,7 +5,7 @@
 **The missing Seatbelt & native Rust runtime for AI agents on Windows.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/LexianLix/WinBelt/ci.yml?branch=main&style=flat-square)](https://github.com/LexianLix/WinBelt/actions)
-[![Version](https://img.shields.io/badge/version-0.3.0-0A84FF?style=flat-square)](CHANGELOG.md)
+[![Crates.io](https://img.shields.io/crates/v/winbelt?style=flat-square&color=0A84FF)](https://crates.io/crates/winbelt)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square)](https://github.com/LexianLix/WinBelt)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
@@ -28,12 +28,10 @@ English | [简体中文](README.zh-CN.md)
 irm https://raw.githubusercontent.com/LexianLix/WinBelt/main/install.ps1 | iex
 ```
 
-### Cargo (from source)
+### Cargo (crates.io)
 
 ```powershell
-git clone https://github.com/LexianLix/WinBelt.git
-cd WinBelt
-cargo install --path crates/winbelt-cli
+cargo install winbelt
 ```
 
 Then bootstrap your Windows AI environment in 5 seconds:
