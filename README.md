@@ -2,78 +2,45 @@
 
 # WinBelt
 
-**The native Windows execution runtime for AI agents.**
+**A native Windows runtime for coding agents.**
 
 [![CI](https://img.shields.io/github/actions/workflow/status/LexianLix/WinBelt/ci.yml?branch=main&style=flat-square)](https://github.com/LexianLix/WinBelt/actions)
-[![Crates.io](https://img.shields.io/crates/v/winbelt?style=flat-square&color=0A84FF)](https://crates.io/crates/winbelt)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/LexianLix/WinBelt?style=flat-square&color=137d73)](https://github.com/LexianLix/WinBelt/releases/tag/v0.4.0)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?style=flat-square)](https://github.com/LexianLix/WinBelt)
-[![Rust](https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 
-English | [简体中文](README.zh-CN.md)
+**[Download for Windows x64](https://github.com/LexianLix/WinBelt/releases/download/v0.4.0/winbelt-v0.4.0-x86_64-pc-windows-msvc.zip)**　·　[Quick start](#start)　·　[MCP](#mcp)　·　[Benchmarks](#bench)　·　[简体中文](README.zh-CN.md)
 
-<br/>
-
-<img src="assets/hero-compare.svg" alt="Vanilla Windows vs WinBelt comparison" width="900" />
+<img src="assets/winbelt-demo.gif" width="920" alt="WinBelt counts a million lines and prints the first three matches for 123." />
 
 </div>
 
----
+Run Unix-style pipelines, isolate commands and manage dev servers from PowerShell. One Rust executable includes a shell, Windows process tools and an MCP server for Claude Code, Codex, Cursor and other clients.
 
-## Why WinBelt?
+**64 MiB pipeline test**　Peak working set for WinBelt fell from 266.25 MiB to **10.17 MiB**. [See methodology](#bench)
 
-AI coding agents (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Windsurf) feel effortless on macOS and Linux — and brittle on Windows. **WinBelt** gives Windows AI agents a single **~2.74 MiB** zero-dependency Rust runtime built around **three core pillars**:
+<a id="start"></a>
 
-| Pillar | What it solves on Windows | Key commands |
-|---|---|---|
-| **1. Run** | PowerShell 5.1 breaks `&&`/`/dev/null`, Git Bash adds cold-start lag, legacy tools emit GBK mojibake & CRLF drift | `winbelt exec` (POSIX shell, globs, pure-Rust `grep`/`jq`/`diff`/`xargs`/`rm -rf`/`lsof`, forced UTF-8) |
-| **2. Isolate** | No lightweight OS sandbox on Windows; runaway agent edits have no instant undo | `winbelt box --kernel --no-net` (Windows Kernel **AppContainer** + Job Object caps), `winbelt box --snapshot` + `winbelt rollback --dry-run` |
-| **3. Manage** | Zombie dev servers hog ports, `os error 32` hides locking PIDs, `.cmd`/`npx` MCP servers flash consoles & break JSON-RPC | `winbelt bg` (bidirectional **ConPTY**), `winbelt lock` (`RmGetList`), `winbelt ports`, `winbelt mcp-wrap`, `winbelt hook` |
+## Try it in PowerShell
 
-> **Optional Desktop Extension (`winbelt ctl`)**: Native Win32/UIA3 clipboard, window control, background `PrintWindow` PNG capture, UIA3 accessibility tree inspection, and desktop notifications — built on the same zero-dependency core.
-
----
-
-## Benchmarks
-
-### v0.4.0 streaming benchmark
-
-Local Windows release builds, one warmup and five timed runs per case. Throughput includes Python producer startup and byte counting via `wc -c`. Memory is the maximum peak working set of WinBelt alone, excluding Python. The producer pauses for 500 ms after the first line in the latency case.
-
-| Metric | v0.3.2 | v0.4.0 |
-|---|---:|---:|
-| Median throughput, 64 MiB | 327.7 MiB/s | 716.7 MiB/s |
-| Peak working set, 64 MiB | 266.25 MiB | 10.17 MiB |
-| Median first-line latency | 570.8 ms | 60.1 ms |
-
-Run `cargo build --release --bin winbelt` then `python scripts/bench-stream.py --baseline PATH_TO_OLD_EXE`. Omit `--baseline PATH_TO_OLD_EXE` to measure the current build alone.
-
-### Historical v0.3.1 measurements
-
-Measured on Windows 11 x64 using [scripts/bench.ps1](scripts/bench.ps1) (**15 runs + 2 warmups**, output equivalence & exit code verified before timing, `winbelt.exe` v0.3.1 = **2.71 MB**):
-
-| Benchmark | **WinBelt** (Median / P95) | Git Bash (Median / P95) | PowerShell 5.1 (Median / P95) | PowerShell 7 (Median / P95) |
-|---|---:|---:|---:|---:|
-| 3-stage pipeline cold start (`echo \| grep \| tr`) | **9.7 ms / 10.5 ms** | 61.7 ms / 65.9 ms | 204.5 ms / 216.3 ms | 287.3 ms / 293.3 ms |
-| Recursive code search (`grep -rn` across `crates/`) | **17.4 ms / 18.6 ms** | 43.3 ms / 51.9 ms | 249.4 ms / 254.1 ms | — |
-| Kernel AppContainer (`--kernel --no-net --keep-acl`) | **63.2 ms / 66.8 ms** | — | — | — |
-| **30-command AI Agent session** (`10× grep + 10× find + 10× head/wc`) | **0.38 s** | 2.17 s (**5.7× slower**) | 6.28 s (**16.5× slower**) | — |
-
----
-
-## Installation
-
-Choose the installation method that matches your security workflow:
-
-### Option A: Cargo (build directly from crates.io source)
+Download the [v0.4.0 ZIP and checksums](https://github.com/LexianLix/WinBelt/releases/tag/v0.4.0), extract the archive and open PowerShell next to `winbelt.exe`. These two commands use builtins only.
 
 ```powershell
-cargo install winbelt
+.\winbelt.exe exec 'seq 1000000 | wc -l'
+# 1000000
+
+.\winbelt.exe exec 'seq 1000000 | grep 123 | head -n 3'
+# 123
+# 1123
+# 1230
 ```
 
-### Option B: Manual Release Download + SHA256 Verification (recommended for air-gapped / security-first setups)
+Add the folder to your user `PATH` to use `winbelt` from any project. The demo replays actual output with timing adjusted for readability.
 
-1. Download `winbelt-v0.4.0-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/latest).
+<details>
+<summary>Verify the ZIP · PowerShell installer · Cargo</summary>
+
+1. Download `winbelt-v0.4.0-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LexianLix/WinBelt/releases/tag/v0.4.0).
 2. Verify the archive hash before extracting:
 
 ```powershell
@@ -84,115 +51,67 @@ Get-Content .\SHA256SUMS.txt
 
 3. Extract `winbelt.exe` to any folder on your `PATH` (for example `%LOCALAPPDATA%\WinBelt\bin`).
 
-### Option C: PowerShell Convenience Script
-
 You can inspect [install.ps1](install.ps1) first — it downloads the official GitHub Release ZIP, verifies `SHA256SUMS.txt`, and adds `%LOCALAPPDATA%\WinBelt\bin` to your user `PATH`:
 
 ```powershell
 irm https://raw.githubusercontent.com/LexianLix/WinBelt/main/install.ps1 | iex
 ```
 
-### Bootstrap Your AI Clients (5 seconds)
+With Rust installed, build the pinned tag below. `cargo install winbelt` follows [crates.io](https://crates.io/crates/winbelt), which may lag GitHub Releases.
 
 ```powershell
-winbelt doctor --fix              # Audit & auto-fix safe Git/UTF-8 traps
-winbelt setup --apply --dry-run   # Preview auto-configuring Claude Code, Cursor, Codex, Antigravity, Gemini CLI
-winbelt setup --apply             # Backup (.winbelt.bak) and merge MCP config + install SKILL.md
-winbelt hook install-claude       # Enable Claude Code PreToolUse guard & PostToolUse lock/port diagnosis
+cargo install --git https://github.com/LexianLix/WinBelt.git --tag v0.4.0 --locked winbelt
 ```
 
----
+</details>
 
-## Core Workflows
+## Pick a task
 
-### 1. Run — Fast POSIX Execution & Forced UTF-8
+| I want to… | Start here |
+|---|---|
+| Limit what the agent reads back | [`exec --max-output-bytes`](#pipes) |
+| Preview client configuration changes | [`setup --apply --dry-run`](#mcp) |
+| Preview rollback counts | [`rollback --dry-run`](#box) |
+| Find a port owner or a file lock | [`ports` and `lock`](#manage) |
+| Start a server and wait for a listener | [`bg start --wait-port`](#manage) |
+
+<a id="pipes"></a>
+
+## Stream data and bound the response
 
 ```powershell
-winbelt exec 'FOO=WinBelt echo "你好 $FOO" | grep -i winbelt && ls crates/*/Cargo.toml 2>/dev/null'
-winbelt exec 'echo "{\"agent\":\"winbelt\",\"tools\":18}" | jq -r ".agent"'
+winbelt exec --json --max-output-bytes 8 'seq 1000000 | wc -l'
 ```
 
-Built-in pure-Rust commands: `grep`, `find`, `jq`, `diff`, `base64`, `xargs`, `rm -rf` (with automatic `RmGetList` lock diagnosis on `os error 32`), `head`, `tail`, `cat`, `wc`, `sed`, `sort`, `uniq`, `cut`, `tr`, `tee`, `stat`, `date`, `mktemp`, `which`, `lsof`, `kill`, `pbcopy`, `pbpaste`, `open`. Every spawned command tree runs inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`) with forced UTF-8 decoding (lossless GB18030/CP1252 fallback).
-
-### Streaming and output limits
+All million lines reach `wc`. Only the final `1000000` and newline count toward the eight-byte limit.
 
 Plain `exec` forwards output as it arrives. Windows anonymous pipes run stages concurrently and block upstream writers when readers fall behind. Streaming paths include external programs, plain `cat`, single-input `head`, `wc -l`, `wc -c`, `seq`, stdin `grep` and ASCII `tr`. Up to 128 stages share a deadline and use separate working directories and environments.
-
-```powershell
-winbelt exec 'seq 1000000 | grep 123 | head -n 3'
-winbelt exec --json --max-output-bytes 1024 'seq 10000'
-```
 
 `exec` and `box` share an 8 MiB default budget across stdout and stderr for the entire script. Zero discards output. MCP accepts `max_output_bytes`. After the limit, readers keep draining without changing the command exit code. JSON and MCP report `output_truncated: true`. Plain CLI warns on stderr. Intermediate pipes and file redirects bypass the capture budget. Use `winbelt exec 'seq 1000000 > result.txt'` to keep all bytes.
 
 The output budget does not bound total process memory. Whole-input tools such as `sort`, `jq` and `xargs` reject stdin above 8 MiB. Streaming `grep` limits individual lines to 8 MiB. File-based and other buffered builtins can allocate additional working memory.
 
-### 2. Isolate — Kernel AppContainer Sandbox & Safe Rollback Snapshots
+<details>
+<summary>Shell syntax and builtins</summary>
+
+WinBelt supports `&&`, `||`, globs and redirects. Bash-specific scripts still require Bash.
+
+Built-in pure-Rust commands: `grep`, `find`, `jq`, `diff`, `base64`, `xargs`, `rm -rf` (with automatic `RmGetList` lock diagnosis on `os error 32`), `head`, `tail`, `cat`, `wc`, `sed`, `sort`, `uniq`, `cut`, `tr`, `tee`, `stat`, `date`, `mktemp`, `which`, `lsof`, `kill`, `pbcopy`, `pbpaste`, `open`.
+
+</details>
+
+<a id="mcp"></a>
+
+## Connect your coding agent
+
+Preview changes for Claude Code, Cursor, Codex, Antigravity, Gemini CLI or Windsurf. The second command applies the Codex configuration.
 
 ```powershell
-# True Windows Kernel AppContainer (no Admin required):
-# Blocks reading ~/.ssh / ~/.aws and blocks all outbound sockets at the Windows kernel!
-winbelt box --kernel --no-net --keep-acl --workspace . "python script.py"
-
-# Capture a lightweight rollback snapshot before risky agent edits, preview, then undo cleanly
-winbelt box --snapshot --workspace . "python refactor.py"
-winbelt rollback --dry-run
-winbelt rollback
-
-# Revoke cached AppContainer workspace ACE anytime
-winbelt box --revoke-acl --workspace .
+winbelt setup --apply --dry-run
+winbelt setup --apply --target codex
 ```
 
-**Rollback Safety Guarantees (`v0.3.1+`)**:
-- `winbelt rollback` defaults strictly to the latest snapshot of the **current working directory** (use `--workspace PATH` or an explicit snapshot ID for another project).
-- Preview exact restore/remove counts with `--dry-run` before mutating disk.
-- Snapshots cover up to 5,000 files (≤ 5 MiB each, depth 8, excluding `.git`, `target`, `node_modules`, `.venv`).
-- **Partial or pre-0.3.1 snapshots never auto-delete files** — they only restore verified backed-up files so original files beyond the cap can never be lost.
-
-### 3. Manage — ConPTY Dev Servers, File Locks, Ports, MCP Proxy & Hooks
-
-```powershell
-# Bidirectional Win32 ConPTY background runner
-winbelt bg start --name web --wait-port 3000 -- npm run dev
-winbelt bg send web "r" --enter           # Send live input / Ctrl-C (\x03) over Windows Named Pipe
-winbelt bg logs web --tail 80             # ANSI-stripped UTF-8 logs
-winbelt bg stop web                       # Cleanly terminates entire child tree (0 leaked ports)
-
-# File-lock doctor (Win32 Restart Manager) & millisecond port radar (IP Helper)
-winbelt lock ./target --kill
-winbelt ports 3000 --kill
-```
-
-**Windowless, Zombie-Free MCP Proxy (`winbelt mcp-wrap`)** — eliminates flashing `.cmd` / `npx` / `uvx` console windows, scrubs BOM/CRLF, diverts stray non-JSON stdout banners to stderr, and kills child trees on editor exit:
-
-```json
-{
-  "mcpServers": {
-    "filesystem": {
-      "command": "winbelt",
-      "args": ["mcp-wrap", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
-    }
-  }
-}
-```
-
-**Claude Code Native Hooks (`winbelt hook`)**:
-- `PreToolUse`: blocks catastrophic root wipes, `C:\Windows\System32` edits, and `~/.ssh` / `~/.aws` / `~/.gnupg` reads.
-- `PostToolUse`: automatically catches `os error 32` / `EBUSY` / `EADDRINUSE` and injects live `RmGetList` lock-holder or port-owner diagnostics straight into the agent's context.
-
-### Optional Extension: Desktop Semantic Control (`winbelt ctl`)
-
-```powershell
-winbelt ctl windows
-winbelt ctl capture --window "Chrome" -o preview.png
-winbelt ctl ui tree --window "Notepad" --depth 4 --json
-winbelt ctl ui invoke --window "Calculator" --element "Seven"
-winbelt ctl notify "WinBelt" "Build & tests passed!"
-```
-
----
-
-## Unified MCP Server (18 Native Tools)
+For clients that accept `mcpServers` JSON, add this entry manually. Make sure your editor can find `winbelt` on `PATH`.
 
 ```json
 {
@@ -205,19 +124,122 @@ winbelt ctl notify "WinBelt" "Build & tests passed!"
 }
 ```
 
-| Pillar | MCP Tools | Purpose |
-|---|---|---|
-| **Run** | `winbelt_exec` | Native POSIX shell + Rust Unix/macOS builtins + forced UTF-8 + Job Object |
-| **Isolate** | `winbelt_sandbox_run` | Job Object + Restricted Token / Kernel AppContainer (`kernel_isolation: true`) + `snapshot` + diff audit |
-| **Manage** | `winbelt_bg_start` / `logs` / `send` / `stop` | Full bidirectional Win32 ConPTY background service lifecycle |
-| **Manage** | `winbelt_find_lock`, `winbelt_ports`, `winbelt_kill_tree`, `winbelt_doctor` | Win32 Restart Manager locks, native IP Helper ports, tree kill, environment diagnostics |
-| **Desktop** | `winbelt_clipboard_get` / `set`, `winbelt_windows_list` / `action`, `winbelt_capture`, `winbelt_ui_tree` / `ui_action`, `winbelt_notify` | Native Win32 clipboard, window management, background `PrintWindow` capture, UIA3 tree/actions, toasts |
+<details>
+<summary>All 18 MCP tools</summary>
 
-Every CLI subcommand also supports `--json` for structured consumption.
+| Task | MCP tools |
+|---|---|
+| Commands | `winbelt_exec`, `winbelt_sandbox_run` |
+| Services | `winbelt_bg_start`, `winbelt_bg_logs`, `winbelt_bg_send`, `winbelt_bg_stop` |
+| Diagnostics | `winbelt_find_lock`, `winbelt_ports`, `winbelt_kill_tree`, `winbelt_doctor` |
+| Desktop | `winbelt_clipboard_get`, `winbelt_clipboard_set`, `winbelt_windows_list`, `winbelt_window_action`, `winbelt_capture`, `winbelt_ui_tree`, `winbelt_ui_action`, `winbelt_notify` |
 
----
+</details>
 
-## Architecture & Roadmap
+<details>
+<summary>MCP proxy, Claude Code hooks and desktop commands</summary>
+
+Wrap another stdio server to keep startup banners off its JSON channel.
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "winbelt",
+      "args": ["mcp-wrap", "--", "npx", "-y", "@modelcontextprotocol/server-filesystem", "."]
+    }
+  }
+}
+```
+
+`winbelt hook install-claude` installs pre-command checks and post-error diagnostics. `winbelt doctor` reports environment settings. `winbelt doctor --fix` changes Git configuration.
+
+### Optional Extension: Desktop Semantic Control (`winbelt ctl`)
+
+```powershell
+winbelt ctl windows
+winbelt ctl capture --window "Chrome" -o preview.png
+winbelt ctl ui tree --window "Notepad" --depth 4 --json
+winbelt ctl ui invoke --window "Calculator" --element "Seven"
+winbelt ctl notify "WinBelt" "Build & tests passed!"
+```
+
+</details>
+
+<a id="box"></a>
+
+## Isolate a command or preview a rollback
+
+The first command uses AppContainer. The second takes a source snapshot in the current directory before running your script.
+
+```powershell
+winbelt box --kernel --no-net --workspace . "echo ready"
+
+winbelt box --snapshot --workspace . "python refactor.py"
+winbelt rollback --dry-run
+```
+
+> **Check the counts before running `winbelt rollback`.** It selects the latest snapshot for the current directory. A complete snapshot can remove files created later, including your own work. Incomplete and legacy snapshots only restore backed-up files.
+
+Snapshots cover up to 5,000 files, 5 MiB per file and eight levels of depth. They skip directories such as `.git`, `node_modules` and `target`. If you used `--keep-acl`, revoke the cached permission with `winbelt box --revoke-acl --workspace .`.
+
+<a id="manage"></a>
+
+## Manage a development server
+
+For an npm project that listens on port 3000, wait for the child process tree to open that port. Replace the port and startup command to match your project.
+
+```powershell
+winbelt bg start --name web --wait-port 3000 -- npm run dev
+winbelt bg logs web --tail 80
+winbelt ports 3000
+winbelt bg stop web
+```
+
+Send input with `winbelt bg send web "r" --enter` while the session is running. To inspect a file lock without terminating anything, run `winbelt lock ./target`.
+
+<a id="bench"></a>
+
+## What changed in v0.4.0?
+
+Local Windows release builds, one warmup and five timed runs per case. Throughput includes Python producer startup and byte counting via `wc -c`. Memory is the maximum peak working set of WinBelt alone, excluding Python. The producer pauses for 500 ms after the first line in the latency case.
+
+| Metric | v0.3.2 | v0.4.0 |
+|---|---:|---:|
+| Median throughput, 64 MiB | 327.7 MiB/s | 716.7 MiB/s |
+| Peak working set, 64 MiB | 266.25 MiB | 10.17 MiB |
+| Median first-line latency | 570.8 ms | 60.1 ms |
+
+Run `cargo build --release --bin winbelt` then `python scripts/bench-stream.py --baseline PATH_TO_OLD_EXE`. Omit `--baseline PATH_TO_OLD_EXE` to measure the current build alone.
+
+See [benchmark code](scripts/bench-stream.py) and [streaming regression tests](crates/winbelt-cli/tests/streaming.rs).
+
+<details>
+<summary>Earlier benchmarks · v0.3.1</summary>
+
+Measured on Windows 11 x64 using [scripts/bench.ps1](scripts/bench.ps1) (**15 runs + 2 warmups**, output equivalence & exit code verified before timing, `winbelt.exe` v0.3.1 = **2.71 MB**):
+
+| Benchmark | **WinBelt** (Median / P95) | Git Bash (Median / P95) | PowerShell 5.1 (Median / P95) | PowerShell 7 (Median / P95) |
+|---|---:|---:|---:|---:|
+| 3-stage pipeline cold start (`echo \| grep \| tr`) | **9.7 ms / 10.5 ms** | 61.7 ms / 65.9 ms | 204.5 ms / 216.3 ms | 287.3 ms / 293.3 ms |
+| Recursive code search (`grep -rn` across `crates/`) | **17.4 ms / 18.6 ms** | 43.3 ms / 51.9 ms | 249.4 ms / 254.1 ms | — |
+| Kernel AppContainer (`--kernel --no-net --keep-acl`) | **63.2 ms / 66.8 ms** | — | — | — |
+| **30-command AI Agent session** (`10× grep + 10× find + 10× head/wc`) | **0.38 s** | 2.17 s (**5.7× slower**) | 6.28 s (**16.5× slower**) | — |
+
+</details>
+
+## Development
+
+Build with Rust stable on Windows. Integration tests and benchmarks also require Python.
+
+```powershell
+cargo build --release --locked --bin winbelt
+cargo test --workspace --locked
+python scripts/bench-stream.py
+```
+
+<details>
+<summary>Workspace and roadmap</summary>
 
 ```text
 winbelt.exe (~2.74 MiB — CLI + 18-Tool MCP Server + Claude Hook Engine)
@@ -228,12 +250,13 @@ winbelt.exe (~2.74 MiB — CLI + 18-Tool MCP Server + Claude Hook Engine)
 └── winbelt-cli      Unified CLI (--json everywhere), 18-tool MCP stdio server, multi-client setup
 ```
 
-- **`v0.4.0`**: True OS-level streaming shell pipelines, backpressure, and configurable output size ceilings.
-- **`v0.3.2`** — Shared deadline, byte-preserving external pipelines and redirects, JSON errors, mandatory installer checksums and session-owned TCP readiness.
-- **`v0.3.1`**: Workspace-scoped rollback, partial-snapshot non-deletion safety invariant, `--dry-run`, 36/36 tests, 15-run P95 + 30-command agent workload benchmarks.
 - **`v0.5.0`**: Deeper sandbox boundary verification matrix & explicit security model documentation.
 - **`v1.0.0`**: Frozen CLI/MCP JSON schemas and stability guarantees.
 
-## License
+</details>
 
-MIT © LexianLix & WinBelt Contributors
+If a command behaves differently on Windows, [open an issue](https://github.com/LexianLix/WinBelt/issues/new) with your WinBelt version, shell, minimal command and expected output. Redact secrets and private paths.
+
+---
+
+[MIT](LICENSE) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/LexianLix/WinBelt/releases) · © LexianLix & WinBelt Contributors
