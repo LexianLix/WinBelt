@@ -1,0 +1,776 @@
+mod mcp_server;
+mod setup;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use winbelt_core::encoding::init_utf8_console;
+use winbelt_core::job::JobLimits;
+use winbelt_core::lock::find_file_locks;
+use winbelt_core::process::{kill_process_tree, list_ports};
+use winbelt_desktop::capture::{capture_screen_png, capture_window_png};
+use winbelt_desktop::clipboard;
+use winbelt_desktop::notify::send_notification;
+use winbelt_desktop::uia::{click_point, inspect_ui_tree, invoke_element, type_text};
+use winbelt_desktop::windows_ctl::{WindowAction, apply_window_action, list_windows};
+use winbelt_sandbox::doctor::run_doctor;
+use winbelt_sandbox::mcp_wrap::run_mcp_wrap;
+use winbelt_sandbox::sandbox::{SandboxOptions, run_sandboxed_exec, run_sandboxed_shell};
+use winbelt_shell::{ExecOptions, run_command_str};
+
+#[derive(Parser)]
+#[command(
+    name = "winbelt",
+    version,
+    about = "The missing Seatbelt & native Rust runtime for AI agents on Windows.",
+    long_about = "WinBelt unifies a fast native POSIX shell, Win32 Job Object + Restricted Token sandbox, Restart Manager file-lock doctor, windowless MCP stdio proxy, and Win32/UIA3 desktop control into one tiny Rust binary."
+)]
+struct Cli {
+    /// Emit structured JSON output for AI agents and scripts
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Execute a POSIX-style command natively with forced UTF-8, Rust Unix builtins, and Job Object tree cleanup
+    Exec {
+        /// Working directory
+        #[arg(long, short = 'C')]
+        cwd: Option<PathBuf>,
+        /// Hard timeout in milliseconds (kills entire process tree)
+        #[arg(long, default_value_t = 120_000)]
+        timeout: u64,
+        /// Optional hard memory cap in MB
+        #[arg(long)]
+        max_mem_mb: Option<u64>,
+        /// Extra environment variables (KEY=VALUE)
+        #[arg(long = "env", short = 'e')]
+        envs: Vec<String>,
+        /// POSIX command string (supports &&, ||, ;, |, >, 2>&1, /dev/null, env vars)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Run a command inside WinBelt's native Windows Seatbelt sandbox
+    Box {
+        /// Workspace root boundary (defaults to current directory)
+        #[arg(long, short = 'w')]
+        workspace: Option<PathBuf>,
+        /// Hard timeout in milliseconds
+        #[arg(long, default_value_t = 60_000)]
+        timeout: u64,
+        /// Hard memory ceiling in MB
+        #[arg(long, default_value_t = 1024)]
+        max_mem_mb: u64,
+        /// Maximum concurrent processes inside Job Object
+        #[arg(long, default_value_t = 32)]
+        max_procs: u32,
+        /// Optional CPU hard cap (1..=100)
+        #[arg(long)]
+        max_cpu: Option<u32>,
+        /// Deny file writes in builtins and redirects
+        #[arg(long)]
+        ro: bool,
+        /// Scrub host secrets/API keys from child environment
+        #[arg(long)]
+        clean_env: bool,
+        /// Sink HTTP/HTTPS proxy env vars to block outbound tool traffic
+        #[arg(long)]
+        no_net: bool,
+        /// Disable before/after workspace file change audit
+        #[arg(long)]
+        no_audit: bool,
+        /// Execute a direct external binary via Win32 Restricted Token instead of POSIX shell
+        #[arg(long)]
+        direct: bool,
+        /// Command string (or executable + args when --direct is set)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Find (and optionally terminate) processes locking a file or directory via Win32 Restart Manager
+    Lock {
+        /// Target file or directory path
+        path: PathBuf,
+        /// Terminate locking process trees cleanly
+        #[arg(long)]
+        kill: bool,
+        /// Max files to scan when target is a directory
+        #[arg(long, default_value_t = 256)]
+        max_files: usize,
+    },
+
+    /// Native millisecond port radar (`lsof -i` for Windows)
+    Ports {
+        /// Optional local port filter
+        port: Option<u16>,
+        /// Show all sockets (default: listening / bound only)
+        #[arg(long, short = 'a')]
+        all: bool,
+        /// Kill processes bound to the specified port (requires explicit port)
+        #[arg(long)]
+        kill: bool,
+    },
+
+    /// Cleanly terminate a process and its entire descendant tree
+    Kill {
+        /// Root process ID
+        pid: u32,
+    },
+
+    /// AppleScript for Windows: clipboard, windows, background PrintWindow capture, UIA3 tree, notifications
+    Ctl {
+        #[command(subcommand)]
+        action: CtlCommand,
+    },
+
+    /// Windowless, CRLF-sanitized, zombie-free MCP stdio wrapper for .cmd / npx / uvx servers
+    McpWrap {
+        /// Working directory for child MCP server
+        #[arg(long, short = 'C')]
+        cwd: Option<PathBuf>,
+        /// Disable diverting stray non-JSON stdout banners to stderr
+        #[arg(long)]
+        no_json_filter: bool,
+        /// Target MCP server command and arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Start the unified WinBelt JSON-RPC 2.0 MCP stdio server (14 native Windows tools)
+    Mcp,
+
+    /// Audit Windows AI-agent readiness (LongPaths, Dev Mode, UTF-8, Git, toolchain, active ports)
+    Doctor,
+
+    /// Print MCP client configuration snippets and optionally install WinBelt SKILL.md
+    Setup {
+        /// Install SKILL.md into ~/.agents/skills/winbelt/SKILL.md
+        #[arg(long)]
+        install_skill: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CtlCommand {
+    /// Read, write, clear, or save clipboard image
+    Clipboard {
+        #[command(subcommand)]
+        op: ClipboardOp,
+    },
+    /// List, focus, move/resize, minimize, maximize, restore, or close desktop windows
+    Windows {
+        #[command(subcommand)]
+        op: Option<WindowOp>,
+    },
+    /// Capture a background window (PrintWindow) or primary screen to PNG
+    Capture {
+        /// Window query (title substring, process name, HWND, or pid:N). Omit for full screen.
+        #[arg(long, short = 'w')]
+        window: Option<String>,
+        /// Output PNG file path
+        #[arg(long, short = 'o')]
+        output: PathBuf,
+    },
+    /// Inspect and interact with Windows UI Automation (UIA3) controls
+    Ui {
+        #[command(subcommand)]
+        op: UiOp,
+    },
+    /// Send a native Windows desktop toast notification
+    Notify { title: String, body: String },
+}
+
+#[derive(Subcommand)]
+enum ClipboardOp {
+    Get,
+    Set { text: String },
+    Clear,
+    Image { output: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum WindowOp {
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    Focus {
+        window: String,
+    },
+    Minimize {
+        window: String,
+    },
+    Maximize {
+        window: String,
+    },
+    Restore {
+        window: String,
+    },
+    Close {
+        window: String,
+    },
+    Move {
+        window: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+#[derive(Subcommand)]
+enum UiOp {
+    Tree {
+        #[arg(long, short = 'w')]
+        window: String,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+        #[arg(long, default_value_t = 200)]
+        max_nodes: usize,
+    },
+    Invoke {
+        #[arg(long, short = 'w')]
+        window: String,
+        #[arg(long, short = 'e')]
+        element: String,
+    },
+    Type {
+        #[arg(long, short = 'w')]
+        window: String,
+        #[arg(long, short = 'e')]
+        element: Option<String>,
+        text: String,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        #[arg(long)]
+        double: bool,
+        #[arg(long)]
+        right: bool,
+    },
+}
+
+fn main() {
+    init_utf8_console();
+    let cli = Cli::parse();
+    let exit_code = match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("winbelt error: {e}");
+            1
+        }
+    };
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    let as_json = cli.json;
+    match cli.command {
+        Commands::Exec {
+            command,
+            cwd,
+            timeout,
+            max_mem_mb,
+            envs,
+        } => {
+            let mut env_map = BTreeMap::new();
+            for pair in envs {
+                if let Some((k, v)) = pair.split_once('=') {
+                    env_map.insert(k.to_owned(), v.to_owned());
+                }
+            }
+            let opts = ExecOptions {
+                cwd: cwd.unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                }),
+                env: env_map,
+                timeout_ms: Some(timeout),
+                job_limits: JobLimits {
+                    memory_limit_bytes: max_mem_mb.map(|mb| (mb as usize) * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let res = run_command_str(&command.join(" "), &opts)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print!("{}", res.stdout);
+                eprint!("{}", res.stderr);
+            }
+            Ok(res.exit_code)
+        }
+
+        Commands::Box {
+            workspace,
+            timeout,
+            max_mem_mb,
+            max_procs,
+            max_cpu,
+            ro,
+            clean_env,
+            no_net,
+            no_audit,
+            direct,
+            command,
+        } => {
+            let opts = SandboxOptions {
+                workspace: workspace.unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                }),
+                timeout_ms: timeout,
+                memory_limit_mb: Some(max_mem_mb),
+                max_processes: Some(max_procs),
+                cpu_max_percent: max_cpu,
+                read_only: ro,
+                clean_env,
+                no_net,
+                audit_changes: !no_audit,
+                restricted_token: true,
+                extra_env: BTreeMap::new(),
+            };
+            let res = if direct {
+                let (prog, rest) = command.split_first().unwrap();
+                run_sandboxed_exec(prog, rest, &opts)?
+            } else {
+                run_sandboxed_shell(&command.join(" "), &opts)?
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print!("{}", res.stdout);
+                eprint!("{}", res.stderr);
+                if let Some(ref audit) = res.audit
+                    && (!audit.created.is_empty()
+                        || !audit.modified.is_empty()
+                        || !audit.deleted.is_empty())
+                {
+                    eprintln!(
+                        "[winbelt box] mode={} duration={}ms created={} modified={} deleted={}",
+                        res.isolation_mode,
+                        res.duration_ms,
+                        audit.created.len(),
+                        audit.modified.len(),
+                        audit.deleted.len()
+                    );
+                }
+            }
+            Ok(res.exit_code)
+        }
+
+        Commands::Lock {
+            path,
+            kill,
+            max_files,
+        } => {
+            let holders = find_file_locks(&path, max_files)?;
+            let mut killed_pids = Vec::new();
+            if kill {
+                for h in &holders {
+                    if let Ok(pids) = kill_process_tree(h.pid) {
+                        killed_pids.extend(pids);
+                    }
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": path.display().to_string(),
+                        "locked": !holders.is_empty(),
+                        "holders": holders,
+                        "killed_pids": killed_pids
+                    }))?
+                );
+            } else if holders.is_empty() {
+                println!("No locks found on {}", path.display());
+            } else {
+                println!("Locked by {} process(es):", holders.len());
+                for h in &holders {
+                    println!(
+                        "  PID {:<7} {:<24} {}",
+                        h.pid,
+                        h.name,
+                        h.executable.as_deref().unwrap_or("")
+                    );
+                }
+                if !killed_pids.is_empty() {
+                    println!("Terminated PIDs: {killed_pids:?}");
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Ports { port, all, kill } => {
+            let entries = list_ports(port, !all)?;
+            let mut killed_pids = Vec::new();
+            if kill {
+                if port.is_none() {
+                    anyhow::bail!("--kill requires specifying a concrete port number");
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for e in &entries {
+                    if seen.insert(e.pid)
+                        && let Ok(pids) = kill_process_tree(e.pid)
+                    {
+                        killed_pids.extend(pids);
+                    }
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "entries": entries,
+                        "killed_pids": killed_pids
+                    }))?
+                );
+            } else if entries.is_empty() {
+                println!("No matching sockets found.");
+            } else {
+                println!(
+                    "{:<6} {:<24} {:<12} {:<7} PROCESS",
+                    "PROTO", "LOCAL", "STATE", "PID"
+                );
+                for e in &entries {
+                    println!(
+                        "{:<6} {:<24} {:<12} {:<7} {}",
+                        e.protocol,
+                        format!("{}:{}", e.local_addr, e.local_port),
+                        e.state,
+                        e.pid,
+                        e.process_name
+                    );
+                }
+                if !killed_pids.is_empty() {
+                    println!("Terminated PIDs: {killed_pids:?}");
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Kill { pid } => {
+            let killed = kill_process_tree(pid)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "killed_pids": killed }))?
+                );
+            } else {
+                println!("Terminated process tree: {killed:?}");
+            }
+            Ok(0)
+        }
+
+        Commands::Ctl { action } => run_ctl(action, as_json),
+
+        Commands::McpWrap {
+            cwd,
+            no_json_filter,
+            cmd,
+        } => {
+            let (prog, rest) = cmd.split_first().unwrap();
+            let code = run_mcp_wrap(prog, rest, cwd.as_deref(), !no_json_filter)?;
+            Ok(code)
+        }
+
+        Commands::Mcp => {
+            mcp_server::run_mcp_server()?;
+            Ok(0)
+        }
+
+        Commands::Doctor => {
+            let report = run_doctor();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "WinBelt Doctor ({}) — {} ok, {} warn, {} fail\n",
+                    report.platform, report.summary.ok, report.summary.warn, report.summary.fail
+                );
+                for c in &report.checks {
+                    let badge = match c.status.as_str() {
+                        "ok" => "[OK]  ",
+                        "warn" => "[WARN]",
+                        _ => "[FAIL]",
+                    };
+                    println!("{badge} {}: {}", c.title, c.detail);
+                    if let Some(ref hint) = c.fix_hint {
+                        println!("       Fix: {hint}");
+                    }
+                }
+                println!("\nToolchain:");
+                for (tool, path) in &report.toolchain {
+                    match path {
+                        Some(p) => println!("  {tool:<8} {p}"),
+                        None => println!("  {tool:<8} (not found)"),
+                    }
+                }
+                if !report.active_dev_ports.is_empty() {
+                    println!("\nActive Dev Ports: {:?}", report.active_dev_ports);
+                }
+            }
+            Ok(if report.summary.fail > 0 { 1 } else { 0 })
+        }
+
+        Commands::Setup { install_skill } => {
+            let out = setup::run_setup(install_skill)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("WinBelt binary: {}\n", out.winbelt_binary);
+                println!(
+                    "Add to your MCP client config (Claude Code / Cursor / Codex / Antigravity / Gemini CLI):"
+                );
+                println!("{}\n", serde_json::to_string_pretty(&out.mcp_snippet)?);
+                println!("Wrap noisy Windows .cmd / npx / uvx MCP servers cleanly:");
+                println!("{}\n", serde_json::to_string_pretty(&out.mcp_wrap_example)?);
+                if !out.installed_files.is_empty() {
+                    println!("Installed skill files:");
+                    for f in &out.installed_files {
+                        println!("  - {f}");
+                    }
+                } else {
+                    println!(
+                        "Tip: pass `--install-skill` to install SKILL.md into ~/.agents/skills/winbelt/SKILL.md"
+                    );
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn run_ctl(action: CtlCommand, as_json: bool) -> Result<i32> {
+    match action {
+        CtlCommand::Clipboard { op } => match op {
+            ClipboardOp::Get => {
+                let text = clipboard::get_text()?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "text": text }))?
+                    );
+                } else {
+                    print!("{text}");
+                }
+            }
+            ClipboardOp::Set { text } => {
+                clipboard::set_text(&text)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "ok": true }))?
+                    );
+                }
+            }
+            ClipboardOp::Clear => {
+                clipboard::clear()?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "ok": true }))?
+                    );
+                }
+            }
+            ClipboardOp::Image { output } => {
+                let info = clipboard::save_image_png(&output)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                } else {
+                    println!(
+                        "Saved clipboard image {}x{} ({} bytes) -> {}",
+                        info.width, info.height, info.bytes, info.path
+                    );
+                }
+            }
+        },
+        CtlCommand::Windows { op } => match op.unwrap_or(WindowOp::List { all: false }) {
+            WindowOp::List { all } => {
+                let list = list_windows(all)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else {
+                    println!("{:<12} {:<7} {:<20} TITLE", "HWND", "PID", "PROCESS");
+                    for w in &list {
+                        let mark = if w.active { "*" } else { " " };
+                        println!(
+                            "{mark}{:<11} {:<7} {:<20} {}",
+                            w.hwnd_hex, w.pid, w.process_name, w.title
+                        );
+                    }
+                }
+            }
+            WindowOp::Focus { window } => {
+                let info = apply_window_action(&window, WindowAction::Focus)?;
+                print_win_action(&info, "Focused", as_json)?;
+            }
+            WindowOp::Minimize { window } => {
+                let info = apply_window_action(&window, WindowAction::Minimize)?;
+                print_win_action(&info, "Minimized", as_json)?;
+            }
+            WindowOp::Maximize { window } => {
+                let info = apply_window_action(&window, WindowAction::Maximize)?;
+                print_win_action(&info, "Maximized", as_json)?;
+            }
+            WindowOp::Restore { window } => {
+                let info = apply_window_action(&window, WindowAction::Restore)?;
+                print_win_action(&info, "Restored", as_json)?;
+            }
+            WindowOp::Close { window } => {
+                let info = apply_window_action(&window, WindowAction::Close)?;
+                print_win_action(&info, "Sent WM_CLOSE to", as_json)?;
+            }
+            WindowOp::Move {
+                window,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let info = apply_window_action(
+                    &window,
+                    WindowAction::MoveResize {
+                        x,
+                        y,
+                        w: width,
+                        h: height,
+                    },
+                )?;
+                print_win_action(&info, "Moved/Resized", as_json)?;
+            }
+        },
+        CtlCommand::Capture { window, output } => {
+            let info = if let Some(w) = window {
+                capture_window_png(&w, &output)?
+            } else {
+                capture_screen_png(&output)?
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "Captured {} ({}x{}, {} bytes) -> {}",
+                    info.target, info.width, info.height, info.bytes, info.path
+                );
+            }
+        }
+        CtlCommand::Ui { op } => match op {
+            UiOp::Tree {
+                window,
+                depth,
+                max_nodes,
+            } => {
+                let tree = inspect_ui_tree(&window, depth, max_nodes)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&tree)?);
+                } else {
+                    print_ui_node(&tree, 0);
+                }
+            }
+            UiOp::Invoke { window, element } => {
+                let detail = invoke_element(&window, &element)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::json!({ "ok": true, "detail": detail })
+                        )?
+                    );
+                } else {
+                    println!("{detail}");
+                }
+            }
+            UiOp::Type {
+                window,
+                element,
+                text,
+            } => {
+                let detail = type_text(&window, element.as_deref(), &text)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::json!({ "ok": true, "detail": detail })
+                        )?
+                    );
+                } else {
+                    println!("{detail}");
+                }
+            }
+            UiOp::Click {
+                x,
+                y,
+                double,
+                right,
+            } => {
+                click_point(x, y, double, right)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::json!({ "ok": true, "x": x, "y": y })
+                        )?
+                    );
+                } else {
+                    println!("Clicked ({x}, {y})");
+                }
+            }
+        },
+        CtlCommand::Notify { title, body } => {
+            send_notification(&title, &body)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "ok": true }))?
+                );
+            } else {
+                println!("Notification sent: {title}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn print_win_action(
+    info: &winbelt_desktop::windows_ctl::WindowInfo,
+    verb: &str,
+    as_json: bool,
+) -> Result<()> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(info)?);
+    } else {
+        println!("{verb}: {} ({})", info.title, info.hwnd_hex);
+    }
+    Ok(())
+}
+
+fn print_ui_node(node: &winbelt_desktop::uia::UiNode, indent: usize) {
+    let pad = "  ".repeat(indent);
+    let aid = if node.automation_id.is_empty() {
+        String::new()
+    } else {
+        format!(" id={}", node.automation_id)
+    };
+    let val = node
+        .value
+        .as_deref()
+        .map(|v| format!(" val=\"{v}\""))
+        .unwrap_or_default();
+    println!(
+        "{pad}[{}] \"{}\"{aid}{val} ({},{},{}x{})",
+        node.control_type, node.name, node.rect.x, node.rect.y, node.rect.width, node.rect.height
+    );
+    for child in &node.children {
+        print_ui_node(child, indent + 1);
+    }
+}

@@ -1,0 +1,11 @@
+# Optional project-level or global (~/.winbelt/config.toml) WinBelt configuration.
+
+default_timeout_secs = 120
+default_memory_limit_mb = 2048
+
+protected_paths = [
+  "~/.ssh",
+  "~/.aws",
+  "~/.gnupg",
+  "~/.kube",
+]
