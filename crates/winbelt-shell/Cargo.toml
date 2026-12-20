@@ -8,10 +8,12 @@ description = "Fast native POSIX-compatible command engine, pure-Rust Unix built
 
 [dependencies]
 winbelt-core.workspace = true
+base64 = "0.22"
 globset.workspace = true
 ignore.workspace = true
 regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 windows.workspace = true

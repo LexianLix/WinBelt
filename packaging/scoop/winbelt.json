@@ -1,0 +1,21 @@
+{
+  "version": "0.2.0",
+  "description": "The missing Seatbelt & native Rust runtime for AI agents on Windows.",
+  "homepage": "https://github.com/winbelt/winbelt",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/winbelt/winbelt/releases/download/v0.2.0/winbelt-v0.2.0-x86_64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_RELEASE_SHA256"
+    }
+  },
+  "bin": "winbelt.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/winbelt/winbelt/releases/download/v$version/winbelt-v$version-x86_64-pc-windows-msvc.zip"
+      }
+    }
+  }
+}

@@ -168,10 +168,161 @@ fn e2e_mcp_stdio_protocol_handshake_and_tool_call() {
     assert_eq!(responses.len(), 3);
     assert_eq!(responses[0]["result"]["serverInfo"]["name"], "winbelt");
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 17);
     assert_eq!(responses[2]["result"]["isError"], false);
     let call_text = responses[2]["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
     assert!(call_text.contains("MCP-LIVE-OK"), "got: {call_text}");
+}
+
+#[test]
+fn e2e_kernel_appcontainer_isolates_workspace() {
+    let base = std::env::temp_dir().join(format!("winbelt_e2e_ac_{}", std::process::id()));
+    let ws = base.join("ws");
+    let outside = base.join("secret_zone");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "KERNEL_BLOCKED_SECRET").unwrap();
+
+    // Workspace write inside AppContainer succeeds
+    let ok = Command::new(bin())
+        .args([
+            "box",
+            "--json",
+            "--kernel",
+            "--no-net",
+            "-w",
+            ws.to_str().unwrap(),
+            "echo kernel-ok > proof.txt",
+        ])
+        .output()
+        .expect("run winbelt box --kernel");
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let v: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert!(
+        v["isolation_mode"]
+            .as_str()
+            .unwrap()
+            .contains("appcontainer-kernel")
+    );
+    assert!(ws.join("proof.txt").is_file());
+
+    // Reading secret outside workspace is blocked by Windows kernel
+    let blocked = Command::new(bin())
+        .args([
+            "box",
+            "--json",
+            "--kernel",
+            "--no-net",
+            "-w",
+            ws.to_str().unwrap(),
+            &format!("type \"{}\"", secret.display()),
+        ])
+        .output()
+        .expect("run winbelt box --kernel outside read");
+    assert!(!blocked.status.success());
+    let bv: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert!(
+        !bv["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("KERNEL_BLOCKED_SECRET")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn e2e_conpty_bg_lifecycle_and_port_readiness() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let session_name = format!("e2e-http-{}", std::process::id());
+    let start = Command::new(bin())
+        .args([
+            "bg",
+            "start",
+            "--json",
+            "--name",
+            &session_name,
+            "--wait-port",
+            &port.to_string(),
+            "--wait-timeout",
+            "10000",
+            "--",
+            "python",
+            "-m",
+            "http.server",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+        ])
+        .output()
+        .expect("run winbelt bg start");
+
+    assert!(
+        start.status.success(),
+        "bg start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let sv: Value = serde_json::from_slice(&start.stdout).expect("bg start json");
+    assert_eq!(sv["ready"], true);
+    assert_eq!(sv["alive"], true);
+
+    let logs = Command::new(bin())
+        .args(["bg", "logs", "--json", &session_name])
+        .output()
+        .expect("run winbelt bg logs");
+    assert!(logs.status.success());
+    let lv: Value = serde_json::from_slice(&logs.stdout).expect("bg logs json");
+    assert_eq!(lv["alive"], true);
+
+    let stop = Command::new(bin())
+        .args(["bg", "stop", "--json", &session_name])
+        .output()
+        .expect("run winbelt bg stop");
+    assert!(stop.status.success());
+
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let ports = Command::new(bin())
+        .args(["ports", "--json", &port.to_string()])
+        .output()
+        .expect("check freed port");
+    let pv: Value = serde_json::from_slice(&ports.stdout).unwrap();
+    assert!(
+        pv["entries"].as_array().unwrap().is_empty(),
+        "port {port} still occupied after bg stop: {pv}"
+    );
+}
+
+#[test]
+fn e2e_shell_jq_diff_and_setup_dry_run() {
+    let out = Command::new(bin())
+        .args([
+            "exec",
+            "--json",
+            r#"echo '{"project":"WinBelt","v":2}' | jq -r '.project'"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["stdout"], "WinBelt\n");
+
+    let setup = Command::new(bin())
+        .args(["setup", "--apply", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(setup.status.success());
+    let sv: Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert!(sv["client_actions"].is_array());
 }

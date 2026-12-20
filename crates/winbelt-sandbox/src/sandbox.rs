@@ -440,7 +440,10 @@ fn spawn_with_restricted_token(
     }
 }
 
-fn build_sandbox_env(opts: &SandboxOptions, temp_dir: &Path) -> BTreeMap<String, String> {
+pub(crate) fn build_sandbox_env(
+    opts: &SandboxOptions,
+    temp_dir: &Path,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if opts.clean_env {
         // Keep only essential Windows runtime vars, scrubbing API keys / tokens / cloud secrets.
@@ -488,7 +491,7 @@ fn build_sandbox_env(opts: &SandboxOptions, temp_dir: &Path) -> BTreeMap<String,
     env
 }
 
-fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
+pub(crate) fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
     let mut block = Vec::new();
     for (k, v) in env {
         let entry = format!("{k}={v}");
@@ -499,7 +502,7 @@ fn build_unicode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
     block
 }
 
-fn join_windows_cmdline(args: &[String]) -> String {
+pub(crate) fn join_windows_cmdline(args: &[String]) -> String {
     args.iter()
         .map(|arg| {
             if arg.is_empty() || arg.contains([' ', '\t', '"']) {
@@ -545,7 +548,7 @@ fn quote_posix_word(w: &str) -> String {
 
 type FileFingerprint = (u64, u128);
 
-fn snapshot_workspace(root: &Path) -> BTreeMap<String, FileFingerprint> {
+pub(crate) fn snapshot_workspace(root: &Path) -> BTreeMap<String, FileFingerprint> {
     let mut map = BTreeMap::new();
     let max_entries = 15_000usize;
     let walker = WalkDir::new(root)
@@ -583,7 +586,10 @@ fn snapshot_workspace(root: &Path) -> BTreeMap<String, FileFingerprint> {
     map
 }
 
-fn diff_workspace(root: &Path, before: &BTreeMap<String, FileFingerprint>) -> WorkspaceAudit {
+pub(crate) fn diff_workspace(
+    root: &Path,
+    before: &BTreeMap<String, FileFingerprint>,
+) -> WorkspaceAudit {
     let after = snapshot_workspace(root);
     let mut created = Vec::new();
     let mut modified = Vec::new();

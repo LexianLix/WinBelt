@@ -14,8 +14,10 @@ use winbelt_desktop::clipboard;
 use winbelt_desktop::notify::send_notification;
 use winbelt_desktop::uia::{click_point, inspect_ui_tree, invoke_element, type_text};
 use winbelt_desktop::windows_ctl::{WindowAction, apply_window_action, list_windows};
-use winbelt_sandbox::doctor::run_doctor;
+use winbelt_sandbox::appcontainer::run_appcontainer_exec;
+use winbelt_sandbox::doctor::{run_doctor, run_doctor_fix};
 use winbelt_sandbox::mcp_wrap::run_mcp_wrap;
+use winbelt_sandbox::pty_bg::{BgStartOptions, bg_list, bg_logs, bg_start, bg_stop, run_bg_host};
 use winbelt_sandbox::sandbox::{SandboxOptions, run_sandboxed_exec, run_sandboxed_shell};
 use winbelt_shell::{ExecOptions, run_command_str};
 
@@ -24,7 +26,7 @@ use winbelt_shell::{ExecOptions, run_command_str};
     name = "winbelt",
     version,
     about = "The missing Seatbelt & native Rust runtime for AI agents on Windows.",
-    long_about = "WinBelt unifies a fast native POSIX shell, Win32 Job Object + Restricted Token sandbox, Restart Manager file-lock doctor, windowless MCP stdio proxy, and Win32/UIA3 desktop control into one tiny Rust binary."
+    long_about = "WinBelt unifies a fast native POSIX shell (with glob/jq/diff/xargs), Windows Kernel AppContainer + Job Object Seatbelt sandbox, ConPTY background service manager, Restart Manager file-lock doctor, windowless MCP proxy, and Win32/UIA3 desktop control into one tiny Rust binary."
 )]
 struct Cli {
     /// Emit structured JSON output for AI agents and scripts
@@ -37,7 +39,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Execute a POSIX-style command natively with forced UTF-8, Rust Unix builtins, and Job Object tree cleanup
+    /// Execute a POSIX-style command natively with forced UTF-8, Rust Unix builtins, globs, and Job Object tree cleanup
     Exec {
         /// Working directory
         #[arg(long, short = 'C')]
@@ -51,12 +53,12 @@ enum Commands {
         /// Extra environment variables (KEY=VALUE)
         #[arg(long = "env", short = 'e')]
         envs: Vec<String>,
-        /// POSIX command string (supports &&, ||, ;, |, >, 2>&1, /dev/null, env vars)
+        /// POSIX command string (supports &&, ||, ;, |, >, 2>&1, /dev/null, globs, env vars)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
 
-    /// Run a command inside WinBelt's native Windows Seatbelt sandbox
+    /// Run a command inside WinBelt's native Windows Seatbelt sandbox (Job Object / Restricted Token / Kernel AppContainer)
     Box {
         /// Workspace root boundary (defaults to current directory)
         #[arg(long, short = 'w')]
@@ -73,13 +75,13 @@ enum Commands {
         /// Optional CPU hard cap (1..=100)
         #[arg(long)]
         max_cpu: Option<u32>,
-        /// Deny file writes in builtins and redirects
+        /// Read-only workspace mode
         #[arg(long)]
         ro: bool,
         /// Scrub host secrets/API keys from child environment
         #[arg(long)]
         clean_env: bool,
-        /// Sink HTTP/HTTPS proxy env vars to block outbound tool traffic
+        /// Block outbound network (kernel-enforced in --kernel mode, proxy-sunk in shell mode)
         #[arg(long)]
         no_net: bool,
         /// Disable before/after workspace file change audit
@@ -88,7 +90,27 @@ enum Commands {
         /// Execute a direct external binary via Win32 Restricted Token instead of POSIX shell
         #[arg(long)]
         direct: bool,
-        /// Command string (or executable + args when --direct is set)
+        /// Enforce true Windows Kernel AppContainer isolation (kernel filesystem + socket boundary!)
+        #[arg(long, alias = "appcontainer")]
+        kernel: bool,
+        /// Command string (or executable + args when --direct or --kernel is set)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+
+    /// Manage ConPTY-supervised background dev servers with ANSI-clean logs and zero-zombie cleanup
+    Bg {
+        #[command(subcommand)]
+        op: BgCommand,
+    },
+
+    /// Hidden ConPTY background supervisor host
+    #[command(hide = true, name = "__bg-host")]
+    BgHost {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        cwd: PathBuf,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -142,17 +164,72 @@ enum Commands {
         cmd: Vec<String>,
     },
 
-    /// Start the unified WinBelt JSON-RPC 2.0 MCP stdio server (14 native Windows tools)
+    /// Start the unified WinBelt JSON-RPC 2.0 MCP stdio server (17 native Windows tools)
     Mcp,
 
-    /// Audit Windows AI-agent readiness (LongPaths, Dev Mode, UTF-8, Git, toolchain, active ports)
-    Doctor,
+    /// Audit Windows AI-agent readiness (and optionally auto-apply safe Git fixes via --fix)
+    Doctor {
+        /// Automatically apply safe user-scope fixes (Git longpaths, autocrlf, quotepath)
+        #[arg(long)]
+        fix: bool,
+    },
 
-    /// Print MCP client configuration snippets and optionally install WinBelt SKILL.md
+    /// Configure AI clients (Claude Code, Cursor, Codex, Antigravity, Gemini CLI, Windsurf) and install SKILL.md
     Setup {
         /// Install SKILL.md into ~/.agents/skills/winbelt/SKILL.md
         #[arg(long)]
         install_skill: bool,
+        /// Automatically backup and merge WinBelt MCP config into detected AI client config files
+        #[arg(long)]
+        apply: bool,
+        /// Specific client to configure when using --apply (all|claude|cursor|codex|antigravity|gemini|windsurf)
+        #[arg(long, default_value = "all")]
+        target: String,
+        /// Preview changes without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BgCommand {
+    /// Start a background command inside a native Win32 ConPTY with optional readiness wait
+    Start {
+        /// Optional friendly session name
+        #[arg(long, short = 'n')]
+        name: Option<String>,
+        /// Working directory
+        #[arg(long, short = 'C')]
+        cwd: Option<PathBuf>,
+        /// Wait until this local TCP/UDP port begins listening before returning
+        #[arg(long)]
+        wait_port: Option<u16>,
+        /// Wait until this regex matches ANSI-stripped PTY output before returning
+        #[arg(long)]
+        wait_regex: Option<String>,
+        /// Readiness wait timeout in milliseconds
+        #[arg(long, default_value_t = 15_000)]
+        wait_timeout: u64,
+        /// Command and arguments to run in ConPTY
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// List background ConPTY sessions and their listening ports
+    List,
+    /// Read recent logs from a background ConPTY session
+    Logs {
+        id: String,
+        #[arg(long, default_value_t = 80)]
+        tail: usize,
+        /// Keep raw VT100/ANSI escape sequences
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Stop one or all background ConPTY sessions (kills entire child process tree)
+    Stop {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -276,11 +353,11 @@ fn run(cli: Cli) -> Result<i32> {
     let as_json = cli.json;
     match cli.command {
         Commands::Exec {
-            command,
             cwd,
             timeout,
             max_mem_mb,
             envs,
+            command,
         } => {
             let mut env_map = BTreeMap::new();
             for pair in envs {
@@ -321,6 +398,7 @@ fn run(cli: Cli) -> Result<i32> {
             no_net,
             no_audit,
             direct,
+            kernel,
             command,
         } => {
             let opts = SandboxOptions {
@@ -338,7 +416,18 @@ fn run(cli: Cli) -> Result<i32> {
                 restricted_token: true,
                 extra_env: BTreeMap::new(),
             };
-            let res = if direct {
+            let res = if kernel {
+                if command.len() == 1 && command[0].contains([' ', '&', '|', '>', '<']) {
+                    run_appcontainer_exec(
+                        "cmd.exe",
+                        &["/D".into(), "/C".into(), command[0].clone()],
+                        &opts,
+                    )?
+                } else {
+                    let (prog, rest) = command.split_first().unwrap();
+                    run_appcontainer_exec(prog, rest, &opts)?
+                }
+            } else if direct {
                 let (prog, rest) = command.split_first().unwrap();
                 run_sandboxed_exec(prog, rest, &opts)?
             } else {
@@ -365,6 +454,99 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             }
             Ok(res.exit_code)
+        }
+
+        Commands::Bg { op } => match op {
+            BgCommand::Start {
+                name,
+                cwd,
+                wait_port,
+                wait_regex,
+                wait_timeout,
+                command,
+            } => {
+                let opts = BgStartOptions {
+                    id: name,
+                    cwd: cwd.unwrap_or_else(|| {
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    }),
+                    command,
+                    wait_port,
+                    wait_regex,
+                    wait_timeout_ms: wait_timeout,
+                };
+                let res = bg_start(&opts)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Session '{}' started (child_pid={}, ready={}, alive={}, waited={}ms)",
+                        res.id, res.child_pid, res.ready, res.alive, res.waited_ms
+                    );
+                    if !res.recent_logs.is_empty() {
+                        println!("--- recent logs ---\n{}", res.recent_logs);
+                    }
+                }
+                Ok(if res.ready { 0 } else { 1 })
+            }
+            BgCommand::List => {
+                let list = bg_list()?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if list.is_empty() {
+                    println!("No background ConPTY sessions.");
+                } else {
+                    println!(
+                        "{:<16} {:<9} {:<7} {:<12} COMMAND",
+                        "ID", "STATUS", "PID", "PORTS"
+                    );
+                    for s in &list {
+                        let ports = if s.listening_ports.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            s.listening_ports
+                                .iter()
+                                .map(|p| p.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
+                        println!(
+                            "{:<16} {:<9} {:<7} {:<12} {}",
+                            s.id, s.status, s.child_pid, ports, s.command
+                        );
+                    }
+                }
+                Ok(0)
+            }
+            BgCommand::Logs { id, tail, raw } => {
+                let res = bg_logs(&id, tail, raw)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if !res.content.is_empty() {
+                    println!("{}", res.content);
+                }
+                Ok(0)
+            }
+            BgCommand::Stop { id, all } => {
+                if id.is_none() && !all {
+                    anyhow::bail!("Specify a session ID or pass --all");
+                }
+                let stopped = bg_stop(id.as_deref(), all)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "stopped": stopped }))?
+                    );
+                } else {
+                    println!("Stopped session(s): {stopped:?}");
+                }
+                Ok(0)
+            }
+        },
+
+        Commands::BgHost { id, cwd, command } => {
+            let code = run_bg_host(&id, &cwd, &command)?;
+            Ok(code)
         }
 
         Commands::Lock {
@@ -488,52 +670,85 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Doctor => {
-            let report = run_doctor();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+        Commands::Doctor { fix } => {
+            if fix {
+                let fx = run_doctor_fix();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&fx)?);
+                } else {
+                    if fx.applied.is_empty() {
+                        println!("No automatic fixes needed.");
+                    } else {
+                        println!("Applied {} fix(es):", fx.applied.len());
+                        for item in &fx.applied {
+                            println!("  [FIXED] {item}");
+                        }
+                    }
+                    if !fx.manual_required.is_empty() {
+                        println!("\nOptional manual / admin items:");
+                        for m in &fx.manual_required {
+                            println!("  - {m}");
+                        }
+                    }
+                    println!();
+                    print_doctor_report(&fx.report_after);
+                }
+                Ok(if fx.report_after.summary.fail > 0 {
+                    1
+                } else {
+                    0
+                })
             } else {
-                println!(
-                    "WinBelt Doctor ({}) — {} ok, {} warn, {} fail\n",
-                    report.platform, report.summary.ok, report.summary.warn, report.summary.fail
-                );
-                for c in &report.checks {
-                    let badge = match c.status.as_str() {
-                        "ok" => "[OK]  ",
-                        "warn" => "[WARN]",
-                        _ => "[FAIL]",
-                    };
-                    println!("{badge} {}: {}", c.title, c.detail);
-                    if let Some(ref hint) = c.fix_hint {
-                        println!("       Fix: {hint}");
+                let report = run_doctor();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print_doctor_report(&report);
+                    if report.summary.warn > 0 {
+                        println!(
+                            "\nTip: run `winbelt doctor --fix` to apply safe Git/UTF-8 fixes automatically."
+                        );
                     }
                 }
-                println!("\nToolchain:");
-                for (tool, path) in &report.toolchain {
-                    match path {
-                        Some(p) => println!("  {tool:<8} {p}"),
-                        None => println!("  {tool:<8} (not found)"),
-                    }
-                }
-                if !report.active_dev_ports.is_empty() {
-                    println!("\nActive Dev Ports: {:?}", report.active_dev_ports);
-                }
+                Ok(if report.summary.fail > 0 { 1 } else { 0 })
             }
-            Ok(if report.summary.fail > 0 { 1 } else { 0 })
         }
 
-        Commands::Setup { install_skill } => {
-            let out = setup::run_setup(install_skill)?;
+        Commands::Setup {
+            install_skill,
+            apply,
+            target,
+            dry_run,
+        } => {
+            let out = setup::run_setup(install_skill, apply, &target, dry_run)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 println!("WinBelt binary: {}\n", out.winbelt_binary);
-                println!(
-                    "Add to your MCP client config (Claude Code / Cursor / Codex / Antigravity / Gemini CLI):"
-                );
-                println!("{}\n", serde_json::to_string_pretty(&out.mcp_snippet)?);
-                println!("Wrap noisy Windows .cmd / npx / uvx MCP servers cleanly:");
-                println!("{}\n", serde_json::to_string_pretty(&out.mcp_wrap_example)?);
+                if !out.client_actions.is_empty() {
+                    println!("AI Client MCP Auto-Configuration:");
+                    for a in &out.client_actions {
+                        let bak = a
+                            .backup
+                            .as_deref()
+                            .map(|b| format!(" (backup: {b})"))
+                            .unwrap_or_default();
+                        let det = a
+                            .detail
+                            .as_deref()
+                            .map(|d| format!(" — {d}"))
+                            .unwrap_or_default();
+                        println!("  [{:<18}] {:<12} {}{bak}{det}", a.status, a.client, a.path);
+                    }
+                    println!();
+                } else {
+                    println!(
+                        "Add to your MCP client config (Claude Code / Cursor / Codex / Antigravity / Gemini CLI):"
+                    );
+                    println!("{}\n", serde_json::to_string_pretty(&out.mcp_snippet)?);
+                    println!("Wrap noisy Windows .cmd / npx / uvx MCP servers cleanly:");
+                    println!("{}\n", serde_json::to_string_pretty(&out.mcp_wrap_example)?);
+                }
                 if !out.installed_files.is_empty() {
                     println!("Installed skill files:");
                     for f in &out.installed_files {
@@ -541,12 +756,40 @@ fn run(cli: Cli) -> Result<i32> {
                     }
                 } else {
                     println!(
-                        "Tip: pass `--install-skill` to install SKILL.md into ~/.agents/skills/winbelt/SKILL.md"
+                        "Tip: run `winbelt setup --apply --dry-run` to preview auto-configuring detected AI clients + SKILL.md"
                     );
                 }
             }
             Ok(0)
         }
+    }
+}
+
+fn print_doctor_report(report: &winbelt_sandbox::doctor::DoctorReport) {
+    println!(
+        "WinBelt Doctor ({}) — {} ok, {} warn, {} fail\n",
+        report.platform, report.summary.ok, report.summary.warn, report.summary.fail
+    );
+    for c in &report.checks {
+        let badge = match c.status.as_str() {
+            "ok" => "[OK]  ",
+            "warn" => "[WARN]",
+            _ => "[FAIL]",
+        };
+        println!("{badge} {}: {}", c.title, c.detail);
+        if let Some(ref hint) = c.fix_hint {
+            println!("       Fix: {hint}");
+        }
+    }
+    println!("\nToolchain:");
+    for (tool, path) in &report.toolchain {
+        match path {
+            Some(p) => println!("  {tool:<8} {p}"),
+            None => println!("  {tool:<8} (not found)"),
+        }
+    }
+    if !report.active_dev_ports.is_empty() {
+        println!("\nActive Dev Ports: {:?}", report.active_dev_ports);
     }
 }
 

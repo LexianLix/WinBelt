@@ -10,7 +10,9 @@ use winbelt_desktop::clipboard;
 use winbelt_desktop::notify::send_notification;
 use winbelt_desktop::uia::{click_point, inspect_ui_tree, invoke_element, type_text};
 use winbelt_desktop::windows_ctl::{WindowAction, apply_window_action, list_windows};
+use winbelt_sandbox::appcontainer::run_appcontainer_exec;
 use winbelt_sandbox::doctor::run_doctor;
+use winbelt_sandbox::pty_bg::{BgStartOptions, bg_list, bg_logs, bg_start, bg_stop};
 use winbelt_sandbox::sandbox::{SandboxOptions, run_sandboxed_shell};
 use winbelt_shell::{ExecOptions, run_command_str};
 
@@ -216,8 +218,64 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
                 restricted_token: true,
                 extra_env: BTreeMap::new(),
             };
-            let res = run_sandboxed_shell(&cmd, &opts).map_err(|e| e.to_string())?;
+            let kernel = args
+                .get("kernel_isolation")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let res = if kernel {
+                run_appcontainer_exec("cmd.exe", &["/D".into(), "/C".into(), cmd], &opts)
+                    .map_err(|e| e.to_string())?
+            } else {
+                run_sandboxed_shell(&cmd, &opts).map_err(|e| e.to_string())?
+            };
             serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "winbelt_bg_start" => {
+            let cmd_arr: Vec<String> =
+                if let Some(arr) = args.get("command").and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_owned()))
+                        .collect()
+                } else {
+                    let s = req_str(args, "command")?;
+                    vec!["cmd.exe".to_owned(), "/D".to_owned(), "/C".to_owned(), s]
+                };
+            let opts = BgStartOptions {
+                id: opt_str(args, "name"),
+                cwd: opt_str(args, "cwd").map(PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                }),
+                command: cmd_arr,
+                wait_port: args
+                    .get("wait_port")
+                    .and_then(|v| v.as_u64())
+                    .map(|p| p as u16),
+                wait_regex: opt_str(args, "wait_regex"),
+                wait_timeout_ms: args
+                    .get("wait_timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(15_000),
+            };
+            let res = bg_start(&opts).map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "winbelt_bg_logs" => {
+            let id = opt_str(args, "id");
+            if let Some(session_id) = id {
+                let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
+                let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                let res = bg_logs(&session_id, tail, raw).map_err(|e| e.to_string())?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            } else {
+                let list = bg_list().map_err(|e| e.to_string())?;
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+        }
+        "winbelt_bg_stop" => {
+            let id = opt_str(args, "id");
+            let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let stopped = bg_stop(id.as_deref(), all).map_err(|e| e.to_string())?;
+            Ok(json!({ "stopped": stopped }))
         }
         "winbelt_find_lock" => {
             let path = PathBuf::from(req_str(args, "path")?);
@@ -424,10 +482,50 @@ fn tool_definitions() -> Value {
                     "max_cpu_percent": { "type": "integer", "description": "Optional CPU hard cap 1..100." },
                     "read_only": { "type": "boolean", "description": "Deny all file mutations inside builtins/redirects." },
                     "clean_env": { "type": "boolean", "description": "Scrub host API keys and secrets from child env." },
-                    "no_net": { "type": "boolean", "description": "Sink HTTP/HTTPS proxy env vars to block outbound tool network traffic." },
+                    "no_net": { "type": "boolean", "description": "Block outbound network (kernel-enforced when kernel_isolation is true)." },
+                    "kernel_isolation": { "type": "boolean", "description": "Run inside a true Windows Kernel AppContainer with temporary workspace NTFS ACL and kernel socket blocking." },
                     "audit_changes": { "type": "boolean", "description": "Return created/modified/deleted workspace files (default true)." }
                 },
                 "required": ["command"]
+            }
+        },
+        {
+            "name": "winbelt_bg_start",
+            "description": "Start a background dev server or watcher inside a native Win32 ConPTY (CreatePseudoConsole) with ANSI-stripped logs, optional port/regex readiness wait, and zero-zombie Job Object supervision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "description": "Command string or argv array to run in ConPTY." },
+                    "name": { "type": "string", "description": "Optional friendly session ID." },
+                    "cwd": { "type": "string", "description": "Optional working directory." },
+                    "wait_port": { "type": "integer", "description": "Wait until this local TCP/UDP port is listening." },
+                    "wait_regex": { "type": "string", "description": "Wait until this regex appears in ANSI-stripped output." },
+                    "wait_timeout_ms": { "type": "integer", "description": "Max readiness wait in ms (default 15000)." }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "winbelt_bg_logs",
+            "description": "List active ConPTY background sessions (omit `id`) or fetch ANSI-stripped tail logs for a specific session `id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Session ID. Omit to list all sessions with live ports." },
+                    "tail": { "type": "integer", "description": "Number of tail lines to return (default 80)." },
+                    "raw": { "type": "boolean", "description": "Preserve raw ANSI escape codes." }
+                }
+            }
+        },
+        {
+            "name": "winbelt_bg_stop",
+            "description": "Cleanly stop one or all ConPTY background sessions and terminate their entire child process trees.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Session ID to stop." },
+                    "all": { "type": "boolean", "description": "Stop all active sessions." }
+                }
             }
         },
         {

@@ -9,7 +9,9 @@ description = "Native Windows Seatbelt sandbox (Job Objects, Restricted Tokens, 
 [dependencies]
 winbelt-core.workspace = true
 winbelt-shell.workspace = true
+regex.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 windows.workspace = true

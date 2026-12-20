@@ -37,6 +37,72 @@ pub struct DoctorSummary {
     pub fail: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorFixReport {
+    pub applied: Vec<String>,
+    pub manual_required: Vec<String>,
+    pub report_after: DoctorReport,
+}
+
+/// Automatically apply safe user-scope fixes (Git longpaths, autocrlf, quotepath)
+/// and list any system-level checks that require Administrator privileges.
+pub fn run_doctor_fix() -> DoctorFixReport {
+    let before = run_doctor();
+    let mut applied = Vec::new();
+    let mut manual_required = Vec::new();
+
+    let git = resolve_executable("git", &BTreeMap::new());
+    for check in &before.checks {
+        if check.status == "ok" {
+            continue;
+        }
+        match check.id.as_str() {
+            "git_longpaths" => {
+                if let Some(ref g) = git
+                    && run_git_set(g, "core.longpaths", "true")
+                {
+                    applied.push("git config --global core.longpaths true".to_owned());
+                }
+            }
+            "git_autocrlf" => {
+                if let Some(ref g) = git
+                    && run_git_set(g, "core.autocrlf", "input")
+                {
+                    applied.push("git config --global core.autocrlf input".to_owned());
+                }
+            }
+            "git_quotepath" => {
+                if let Some(ref g) = git
+                    && run_git_set(g, "core.quotepath", "false")
+                {
+                    applied.push("git config --global core.quotepath false".to_owned());
+                }
+            }
+            _ => {
+                if let Some(ref hint) = check.fix_hint {
+                    manual_required.push(format!("{}: {hint}", check.title));
+                }
+            }
+        }
+    }
+
+    let report_after = run_doctor();
+    DoctorFixReport {
+        applied,
+        manual_required,
+        report_after,
+    }
+}
+
+fn run_git_set(git: &std::path::Path, key: &str, value: &str) -> bool {
+    Command::new(git)
+        .args(["config", "--global", key, value])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn run_doctor() -> DoctorReport {
     let mut checks = Vec::new();
 

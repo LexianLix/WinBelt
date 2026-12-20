@@ -1,6 +1,7 @@
 use crate::builtins::{BuiltinContext, is_builtin, resolve_executable, run_builtin};
 use crate::parser::{
-    ChainOp, Pipeline, Redirect, RedirectKind, SimpleCommand, finalize_word, parse_command_list,
+    ChainOp, Pipeline, Redirect, RedirectKind, SimpleCommand, expand_word_preserving_glob_escapes,
+    finalize_word, parse_command_list,
 };
 use crate::{ExecOptions, ExecResult};
 use std::collections::BTreeMap;
@@ -180,11 +181,15 @@ fn run_simple_command(
         });
     }
 
-    let argv: Vec<String> = cmd
-        .argv
-        .iter()
-        .map(|w| finalize_word(w, &local_env, last_status))
-        .collect();
+    let mut argv: Vec<String> = Vec::with_capacity(cmd.argv.len());
+    for (idx, w) in cmd.argv.iter().enumerate() {
+        let with_vars = expand_word_preserving_glob_escapes(w, &local_env, last_status);
+        if idx == 0 {
+            argv.push(with_vars.replace('\u{E001}', "*").replace('\u{E002}', "?"));
+        } else {
+            argv.extend(expand_glob_token(&with_vars, cwd));
+        }
+    }
     let prog = &argv[0];
     let args = &argv[1..];
 
@@ -203,7 +208,9 @@ fn run_simple_command(
         }
     }
 
-    let mut stage = if is_builtin(prog) {
+    let mut stage = if prog == "xargs" {
+        run_xargs(args, &stdin_data, cwd, &local_env, opts, timeout_ms)?
+    } else if is_builtin(prog) {
         let mut bctx = BuiltinContext {
             cwd,
             env: if cmd.assignments.is_empty() {
@@ -487,6 +494,224 @@ fn apply_output_redirects(
     }
 }
 
+/// Expand an argument containing unquoted `*` or `?` wildcards relative to `cwd`.
+/// Quoted wildcards (`\u{E001}`, `\u{E002}`) are restored to literal `*`/`?` without expanding.
+fn expand_glob_token(token: &str, cwd: &Path) -> Vec<String> {
+    let literal = token.replace('\u{E001}', "*").replace('\u{E002}', "?");
+    if !token.contains(['*', '?']) {
+        return vec![literal];
+    }
+
+    let norm = literal.replace('\\', "/");
+    let has_recursive = norm.contains("**");
+
+    // Determine walk base directory before the first wildcard segment
+    let segments: Vec<&str> = norm.split('/').collect();
+    let first_wild = segments
+        .iter()
+        .position(|s| s.contains(['*', '?']))
+        .unwrap_or(0);
+
+    let (walk_root, prefix_depth) = if first_wild > 0 {
+        let prefix = segments[..first_wild].join("/");
+        let base = translate_posix_path(&prefix, cwd);
+        (base, first_wild)
+    } else {
+        (cwd.to_path_buf(), 0)
+    };
+
+    if !walk_root.exists() {
+        return vec![literal];
+    }
+
+    let Ok(glob) = globset::GlobBuilder::new(&norm)
+        .literal_separator(!has_recursive)
+        .build()
+    else {
+        return vec![literal];
+    };
+    let matcher = glob.compile_matcher();
+
+    let mut walker = walkdir::WalkDir::new(&walk_root);
+    if !has_recursive {
+        let remaining_depth = segments.len().saturating_sub(prefix_depth);
+        walker = walker.max_depth(remaining_depth);
+    }
+
+    let mut matches = Vec::new();
+    for entry in walker.into_iter().flatten() {
+        if entry.path() == cwd {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(cwd)
+            .unwrap_or(entry.path())
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        if matcher.is_match(&rel) {
+            matches.push(rel);
+        }
+    }
+
+    if matches.is_empty() {
+        vec![literal]
+    } else {
+        matches.sort();
+        matches
+    }
+}
+
+fn run_xargs(
+    args: &[String],
+    stdin_data: &str,
+    cwd: &mut PathBuf,
+    env: &BTreeMap<String, String>,
+    opts: &ExecOptions,
+    timeout_ms: Option<u64>,
+) -> Result<StageOutput> {
+    let mut replace_str: Option<String> = None;
+    let mut max_args: Option<usize> = None;
+    let mut no_run_if_empty = false;
+    let mut cmd_start = 0;
+
+    while cmd_start < args.len() {
+        match args[cmd_start].as_str() {
+            "-I" => {
+                if let Some(p) = args.get(cmd_start + 1) {
+                    replace_str = Some(p.clone());
+                    cmd_start += 2;
+                    continue;
+                }
+            }
+            "-n" => {
+                if let Some(n) = args
+                    .get(cmd_start + 1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    max_args = Some(n.max(1));
+                    cmd_start += 2;
+                    continue;
+                }
+            }
+            "-r" | "--no-run-if-empty" => {
+                no_run_if_empty = true;
+                cmd_start += 1;
+                continue;
+            }
+            _ => break,
+        }
+        cmd_start += 1;
+    }
+
+    let template = if cmd_start < args.len() {
+        args[cmd_start..].to_vec()
+    } else {
+        vec!["echo".to_owned()]
+    };
+
+    let items: Vec<String> = if replace_str.is_some() {
+        stdin_data
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    } else {
+        stdin_data
+            .split_whitespace()
+            .map(|s| s.to_owned())
+            .collect()
+    };
+
+    if items.is_empty() && no_run_if_empty {
+        return Ok(StageOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            lock_diagnostics: Vec::new(),
+        });
+    }
+
+    let mut invocations: Vec<Vec<String>> = Vec::new();
+    if let Some(ref ph) = replace_str {
+        for item in &items {
+            let expanded = template
+                .iter()
+                .map(|t| t.replace(ph, item))
+                .collect::<Vec<_>>();
+            invocations.push(expanded);
+        }
+    } else if let Some(chunk_size) = max_args {
+        for chunk in items.chunks(chunk_size) {
+            let mut full = template.clone();
+            full.extend(chunk.iter().cloned());
+            invocations.push(full);
+        }
+    } else {
+        let mut full = template.clone();
+        full.extend(items);
+        invocations.push(full);
+    }
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let mut locks = Vec::new();
+    let mut code = 0;
+
+    for argv in invocations {
+        if argv.is_empty() {
+            continue;
+        }
+        let prog = &argv[0];
+        let sub_args = &argv[1..];
+        let mut env_clone = env.clone();
+        let res = if is_builtin(prog) {
+            let mut bctx = BuiltinContext {
+                cwd,
+                env: &mut env_clone,
+                stdin: "",
+                write_root: opts.write_root.as_deref(),
+                read_only: opts.read_only,
+            };
+            let out = run_builtin(prog, sub_args, &mut bctx);
+            StageOutput {
+                exit_code: out.exit_code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                timed_out: false,
+                lock_diagnostics: out.lock_diagnostics,
+            }
+        } else {
+            run_external(prog, sub_args, "", cwd, &env_clone, opts, timeout_ms)?
+        };
+        stdout.push_str(&res.stdout);
+        stderr.push_str(&res.stderr);
+        locks.extend(res.lock_diagnostics);
+        if res.exit_code != 0 {
+            code = res.exit_code;
+        }
+        if res.timed_out {
+            return Ok(StageOutput {
+                exit_code: 124,
+                stdout,
+                stderr,
+                timed_out: true,
+                lock_diagnostics: locks,
+            });
+        }
+    }
+
+    Ok(StageOutput {
+        exit_code: code,
+        stdout,
+        stderr,
+        timed_out: false,
+        lock_diagnostics: locks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +726,55 @@ mod tests {
         .unwrap();
         assert_eq!(res.exit_code, 0);
         assert_eq!(res.stdout, "hello WinBelt\nok\n");
+    }
+
+    #[test]
+    fn supports_jq_base64_xargs_and_globbing() {
+        let opts = ExecOptions::default();
+
+        // jq-lite
+        let j = execute_script(
+            r#"echo '{"name":"WinBelt","tools":[1,2,3]}' | jq -r '.name'"#,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(j.exit_code, 0);
+        assert_eq!(j.stdout.trim(), "WinBelt");
+
+        let jlen =
+            execute_script(r#"echo '{"tools":[1,2,3]}' | jq '.tools | length'"#, &opts).unwrap();
+        assert_eq!(jlen.stdout.trim(), "3");
+
+        // base64 round-trip
+        let b64 = execute_script("echo -n WinBelt | base64 | base64 -d", &opts).unwrap();
+        assert_eq!(b64.stdout, "WinBelt");
+
+        // xargs -I
+        let x = execute_script("printf 'a\\nb\\n' | xargs -I {} echo item:{}", &opts).unwrap();
+        assert_eq!(x.stdout, "item:a\nitem:b\n");
+    }
+
+    #[test]
+    fn expands_unquoted_globs_but_preserves_quoted_wildcards() {
+        let dir = std::env::temp_dir().join(format!("winbelt_glob_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        std::fs::write(dir.join("b.txt"), "2").unwrap();
+        std::fs::write(dir.join("c.md"), "3").unwrap();
+
+        let opts = ExecOptions {
+            cwd: dir.clone(),
+            ..Default::default()
+        };
+
+        let expanded = execute_script("echo *.txt", &opts).unwrap();
+        assert_eq!(expanded.stdout.trim(), "a.txt b.txt");
+
+        let literal = execute_script("echo '*.txt'", &opts).unwrap();
+        assert_eq!(literal.stdout.trim(), "*.txt");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

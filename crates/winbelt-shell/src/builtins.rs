@@ -31,7 +31,7 @@ pub struct BuiltinContext<'a> {
 }
 
 impl<'a> BuiltinContext<'a> {
-    fn resolve(&self, raw: &str) -> PathBuf {
+    pub(crate) fn resolve(&self, raw: &str) -> PathBuf {
         translate_posix_path(raw, self.cwd)
     }
 
@@ -57,52 +57,56 @@ impl<'a> BuiltinContext<'a> {
 
 /// Returns `true` if `cmd` is handled by WinBelt's native pure-Rust Unix/macOS builtins.
 pub fn is_builtin(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "echo"
-            | "printf"
-            | "pwd"
-            | "cd"
-            | "env"
-            | "export"
-            | "unset"
-            | "true"
-            | "false"
-            | "sleep"
-            | "ls"
-            | "cat"
-            | "head"
-            | "tail"
-            | "wc"
-            | "grep"
-            | "egrep"
-            | "fgrep"
-            | "find"
-            | "sort"
-            | "uniq"
-            | "cut"
-            | "tr"
-            | "sed"
-            | "tee"
-            | "seq"
-            | "rm"
-            | "mkdir"
-            | "touch"
-            | "cp"
-            | "mv"
-            | "basename"
-            | "dirname"
-            | "realpath"
-            | "which"
-            | "lsof"
-            | "kill"
-            | "pbcopy"
-            | "pbpaste"
-            | "open"
-    )
+    crate::builtins_extra::is_extra_builtin(cmd)
+        || matches!(
+            cmd,
+            "echo"
+                | "printf"
+                | "pwd"
+                | "cd"
+                | "env"
+                | "export"
+                | "unset"
+                | "true"
+                | "false"
+                | "sleep"
+                | "ls"
+                | "cat"
+                | "head"
+                | "tail"
+                | "wc"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "find"
+                | "sort"
+                | "uniq"
+                | "cut"
+                | "tr"
+                | "sed"
+                | "tee"
+                | "seq"
+                | "rm"
+                | "mkdir"
+                | "touch"
+                | "cp"
+                | "mv"
+                | "basename"
+                | "dirname"
+                | "realpath"
+                | "which"
+                | "lsof"
+                | "kill"
+                | "pbcopy"
+                | "pbpaste"
+                | "open"
+        )
 }
 
 pub fn run_builtin(cmd: &str, args: &[String], ctx: &mut BuiltinContext<'_>) -> BuiltinOutput {
+    if crate::builtins_extra::is_extra_builtin(cmd) {
+        return crate::builtins_extra::run_extra_builtin(cmd, args, ctx);
+    }
     match cmd {
         "echo" => b_echo(args),
         "printf" => b_printf(args),

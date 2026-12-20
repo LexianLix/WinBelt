@@ -236,11 +236,12 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                         closed = true;
                         break;
                     }
-                    // Escape `$` in single-quoted literal using private-use sentinel `\u{E000}`
-                    if chars[i] == '$' {
-                        word.push('\u{E000}');
-                    } else {
-                        word.push(chars[i]);
+                    // Escape `$`, `*`, `?` inside single quotes using private-use sentinels
+                    match chars[i] {
+                        '$' => word.push('\u{E000}'),
+                        '*' => word.push('\u{E001}'),
+                        '?' => word.push('\u{E002}'),
+                        other => word.push(other),
                     }
                     i += 1;
                 }
@@ -270,7 +271,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                             continue;
                         }
                     }
-                    word.push(chars[i]);
+                    match chars[i] {
+                        '*' => word.push('\u{E001}'),
+                        '?' => word.push('\u{E002}'),
+                        other => word.push(other),
+                    }
                     i += 1;
                 }
                 if !closed {
@@ -309,10 +314,23 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
     Ok(tokens)
 }
 
-/// Expand variables on a tokenized raw word, restoring literal escaped `$`.
+/// Expand variables on a tokenized raw word, restoring literal escaped `$`, `*`, `?`.
 pub fn finalize_word(raw: &str, env: &BTreeMap<String, String>, last_status: i32) -> String {
     let expanded = expand_vars(raw, env, last_status);
-    expanded.replace('\u{E000}', "$")
+    expanded
+        .replace('\u{E000}', "$")
+        .replace('\u{E001}', "*")
+        .replace('\u{E002}', "?")
+}
+
+/// Expand variables and keep glob-escape sentinels intact so the executor can distinguish
+/// unquoted wildcards (`*`, `?`) from quoted literals (`"*.rs"`).
+pub fn expand_word_preserving_glob_escapes(
+    raw: &str,
+    env: &BTreeMap<String, String>,
+    last_status: i32,
+) -> String {
+    expand_vars(raw, env, last_status).replace('\u{E000}', "$")
 }
 
 pub fn parse_command_list(input: &str) -> Result<Option<CommandList>> {
